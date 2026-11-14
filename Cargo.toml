@@ -1,0 +1,50 @@
+[package]
+name = "winpilot-mcp"
+version = "0.3.0"
+edition = "2021"
+license = "MIT"
+description = "WinPilot MCP — Lightweight, zero-dependency Windows GUI control & visual debug MCP server for AI Agents"
+repository = "https://github.com/Purestblues/winpilot-mcp"
+homepage = "https://github.com/Purestblues/winpilot-mcp"
+keywords = ["mcp", "windows", "gui", "automation", "uiautomation"]
+categories = ["command-line-utilities", "os::windows-apis"]
+
+[dependencies]
+# 异步运行时与序列化
+tokio = { version = "1.38", features = ["full"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+anyhow = "1.0"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+
+# 图像编码与压缩（纯 Rust 零系统依赖）
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+
+# Windows 原生系统 API 绑定
+[dependencies.windows]
+version = "0.58"
+features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Input_Ime",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dwm",
+    "Win32_Storage_Xps",
+    "Win32_System_Threading",
+    "Win32_System_SystemInformation",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_UI_Accessibility",
+    "Win32_UI_HiDpi",
+    "Win32_System_Com",
+]
+
+# 编译优化：生成超小体积、单文件独立二进制
+[profile.release]
+opt-level = "z"     # 针对体积优化
+lto = true          # 链接时优化
+codegen-units = 1
+panic = "abort"
+strip = true        # 剔除符号表

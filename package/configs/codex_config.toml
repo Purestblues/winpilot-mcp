@@ -1,0 +1,7 @@
+# Template only: replace __GUI_AGENT_EXE__ with the absolute path to winpilot-mcp.exe
+# (or run: powershell -NoProfile -ExecutionPolicy Bypass -File ./install.ps1 -PrintConfig -Target codex)
+# Target file: ~/.codex/config.toml
+
+[mcp_servers.gui_controller]
+command = '__GUI_AGENT_EXE__'
+args = []

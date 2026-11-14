@@ -1,0 +1,26 @@
+1 VERSIONINFO
+FILEVERSION 0,3,0,0
+PRODUCTVERSION 0,3,0,0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS 0x40004L
+FILETYPE 0x1L
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "WinPilot MCP - Lightweight Windows GUI Control & Visual Debug MCP Server"
+            VALUE "FileVersion", "0.3.0"
+            VALUE "InternalName", "winpilot-mcp.exe"
+            VALUE "OriginalFilename", "winpilot-mcp.exe"
+            VALUE "ProductName", "WinPilot MCP"
+            VALUE "ProductVersion", "0.3.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

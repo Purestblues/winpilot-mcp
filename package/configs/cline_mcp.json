@@ -1,0 +1,11 @@
+{
+  "__comment": "Template only: replace __GUI_AGENT_EXE__ with the absolute path to winpilot-mcp.exe (or run install.ps1 -PrintConfig -Target cline)",
+  "mcpServers": {
+    "gui_controller": {
+      "command": "__GUI_AGENT_EXE__",
+      "args": [],
+      "disabled": false,
+      "autoApprove": []
+    }
+  }
+}
