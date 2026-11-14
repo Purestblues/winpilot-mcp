@@ -288,7 +288,8 @@ pub async fn handle_request(req: JsonRpcRequest) -> Option<JsonRpcResponse> {
                     "serverInfo": {
                         "name": "winpilot-mcp",
                         "version": env!("CARGO_PKG_VERSION")
-                    }
+                    },
+                    "instructions": "Use winpilot-mcp (gui_controller) proactively whenever developing, modifying, or debugging Windows desktop/GUI applications (WPF, WinUI, Avalonia, WinForms, Qt, Tauri, Electron, etc.) to launch, inspect UI Automation trees, interact with controls, capture screenshots, and verify visual/functional correctness before reporting completion."
                 }),
             ))
         }

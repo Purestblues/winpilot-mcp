@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.3.1 (2026-11-14)
+
+- **Proactive Agent Discovery & Triggering**:
+  - Updated `gui-verify` skill `description` with explicit trigger conditions (whenever creating, modifying, or debugging Windows desktop/GUI apps) so Agents automatically invoke UI verification instead of stopping at compilation.
+  - Added MCP `instructions` to the `initialize` response in `winpilot-mcp` so MCP hosts and Agents understand when to proactively use `gui_controller` tools.
+
 ## v0.3.0 (2026-11-14)
 
 - Renamed project & binary to **WinPilot MCP** (`winpilot-mcp.exe`).

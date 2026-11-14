@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.3.1 (2026-11-14)
+
+- **增强 Agent 自动按需触发能力**：
+  - 优化 `gui-verify` Skill 的 `description`，补充明确的触发时机（创建/修改/修复任何 Windows 桌面或 GUI 应用代码时主动触发），避免 Agent 仅停留在编译通过。
+  - 在 MCP `initialize` 响应中新增 `instructions` 字段，向 MCP 宿主与 Agent 声明服务端适用场景与主动自测指引。
+
 ## v0.3.0 (2026-11-14)
 
 ### Fixed (P0 / P1 / P2)

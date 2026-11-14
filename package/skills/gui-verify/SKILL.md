@@ -1,6 +1,6 @@
 ---
 name: gui-verify
-description: 指导 Agent 如何全自动构建、运行、操控、截屏并验证 Windows GUI 桌面应用
+description: 当创建、修改或修复任何 Windows 桌面/GUI 应用代码（WPF、WinUI、Avalonia、WinForms、Qt、Tauri、Electron、Slint 等），或需要检查窗口界面、交互流程与视觉效果时，必须主动调用本 Skill。指导 Agent 使用 gui_controller MCP 全自动构建、启动、审查控件树、操控、截屏并验证 Windows GUI 桌面应用，而不仅仅停留在编译通过。
 ---
 
 # GUI 应用全自动验证工作流
