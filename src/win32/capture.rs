@@ -76,12 +76,16 @@ pub fn default_cache_dir() -> PathBuf {
     base.join(".gui_cache")
 }
 
-fn timestamp_filename() -> String {
+pub fn timestamp_stem() -> String {
     let st = unsafe { GetLocalTime() };
     format!(
-        "window_{:04}{:02}{:02}_{:02}{:02}{:02}_{:03}.jpg",
+        "{:04}{:02}{:02}_{:02}{:02}{:02}_{:03}",
         st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds
     )
+}
+
+fn timestamp_filename() -> String {
+    format!("window_{}.jpg", timestamp_stem())
 }
 
 fn resolve_save_path(save_path: Option<&str>) -> Result<PathBuf> {
@@ -106,7 +110,7 @@ fn resolve_save_path(save_path: Option<&str>) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn normalize_path_string(path: &Path) -> String {
+pub fn normalize_path_string(path: &Path) -> String {
     let abs = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let s = abs.to_string_lossy().replace('\\', "/");
     s.strip_prefix("//?/").unwrap_or(&s).to_string()
@@ -198,7 +202,13 @@ pub fn capture_window(
     })
 }
 
-fn capture_hwnd_rgb(hwnd: HWND, left: i32, top: i32, width: i32, height: i32) -> Result<RgbImage> {
+pub fn capture_hwnd_bgra(
+    hwnd: HWND,
+    left: i32,
+    top: i32,
+    width: i32,
+    height: i32,
+) -> Result<Vec<u8>> {
     unsafe {
         let hdc_screen = GetDC(HWND::default());
         if hdc_screen.0.is_null() {
@@ -247,16 +257,22 @@ fn capture_hwnd_rgb(hwnd: HWND, left: i32, top: i32, width: i32, height: i32) ->
                 .map_err(|e| anyhow!("PrintWindow and BitBlt fallback both failed: {e}"))?;
         }
 
-        let pixel_count = (width as usize) * (height as usize);
-        let bgra = std::slice::from_raw_parts(bits_ptr as *const u8, pixel_count * 4);
-        let mut rgb = Vec::with_capacity(pixel_count * 3);
-        for px in bgra.chunks_exact(4) {
-            rgb.push(px[2]); // R
-            rgb.push(px[1]); // G
-            rgb.push(px[0]); // B
-        }
-
-        RgbImage::from_raw(width as u32, height as u32, rgb)
-            .ok_or_else(|| anyhow!("Failed to construct RgbImage from captured pixels"))
+        let byte_len = (width as usize) * (height as usize) * 4;
+        let bgra = std::slice::from_raw_parts(bits_ptr as *const u8, byte_len);
+        Ok(bgra.to_vec())
     }
+}
+
+fn capture_hwnd_rgb(hwnd: HWND, left: i32, top: i32, width: i32, height: i32) -> Result<RgbImage> {
+    let bgra = capture_hwnd_bgra(hwnd, left, top, width, height)?;
+    let pixel_count = (width as usize) * (height as usize);
+    let mut rgb = Vec::with_capacity(pixel_count * 3);
+    for px in bgra.chunks_exact(4) {
+        rgb.push(px[2]); // R
+        rgb.push(px[1]); // G
+        rgb.push(px[0]); // B
+    }
+
+    RgbImage::from_raw(width as u32, height as u32, rgb)
+        .ok_or_else(|| anyhow!("Failed to construct RgbImage from captured pixels"))
 }

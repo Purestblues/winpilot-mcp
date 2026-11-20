@@ -171,6 +171,12 @@ pub fn move_mouse(sx: i32, sy: i32) -> Result<()> {
     send_inputs(&[mouse_move_input(sx, sy)])
 }
 
+pub fn hover(hwnd: HWND, x: f64, y: f64, allow_outside: bool) -> Result<(i32, i32, i32, i32)> {
+    let (sx, sy, rx, ry) = resolve_screen_coords(hwnd, x, y, allow_outside)?;
+    move_mouse(sx, sy)?;
+    Ok((sx, sy, rx, ry))
+}
+
 pub fn click_screen_point(sx: i32, sy: i32, button: MouseButton, double: bool) -> Result<()> {
     move_mouse(sx, sy)?;
     std::thread::sleep(Duration::from_millis(15));

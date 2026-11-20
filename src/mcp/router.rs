@@ -91,8 +91,75 @@ pub fn list_tools() -> Vec<ToolDefinition> {
             }),
         },
         ToolDefinition {
+            name: "gui_record",
+            description: "Record dynamic animations or transitions of a window at 5-60 fps (via Windows Graphics Capture with GDI memory-buffered fallback), outputting an H.264 MP4 video and/or an annotated timestamped filmstrip contact sheet plus pixel-motion timing metrics.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "window_title": {
+                        "type": "string",
+                        "description": "Target window title (unique match) or hex handle"
+                    },
+                    "duration_ms": {
+                        "type": "integer",
+                        "description": "Recording duration in milliseconds (default: 1500, range: 150..15000)",
+                        "default": 1500
+                    },
+                    "fps": {
+                        "type": "integer",
+                        "description": "Target frames per second (default: 30, range: 5..60)",
+                        "default": 30
+                    },
+                    "output_mode": {
+                        "type": "string",
+                        "enum": ["both", "mp4", "filmstrip", "frames"],
+                        "description": "Output format: both (H.264 MP4 + timestamped filmstrip grid, default), mp4, filmstrip (single grid image for image-only hosts), or frames (individual JPEGs)",
+                        "default": "both"
+                    },
+                    "filmstrip_frames": {
+                        "type": "integer",
+                        "description": "Number of keyframes to place in filmstrip/frames output (default: 9, range: 2..24)",
+                        "default": 9
+                    },
+                    "max_edge": {
+                        "type": "integer",
+                        "description": "Maximum pixel dimension along longest edge (default: 1024, range: 256..1920)",
+                        "default": 1024
+                    },
+                    "crop_region": {
+                        "type": "array",
+                        "items": { "type": "integer" },
+                        "minItems": 4,
+                        "maxItems": 4,
+                        "description": "Optional window-relative physical pixel crop region [x, y, width, height]"
+                    },
+                    "save_dir": {
+                        "type": "string",
+                        "description": "Optional output directory (defaults to ~/.gui_cache/)"
+                    },
+                    "save_prefix": {
+                        "type": "string",
+                        "description": "Optional filename prefix (defaults to 'record')"
+                    },
+                    "backend": {
+                        "type": "string",
+                        "enum": ["auto", "wgc", "gdi"],
+                        "description": "Capture backend: auto (WGC with GDI fallback, default), wgc, or gdi",
+                        "default": "auto"
+                    },
+                    "auto_focus": {
+                        "type": "boolean",
+                        "description": "Bring window to foreground before recording (default: false)",
+                        "default": false
+                    }
+                },
+                "required": ["window_title"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
             name: "gui_act",
-            description: "Pre-validate and execute a batch of GUI actions on a window (all-or-nothing validation before execution). Coordinates are relative to the full window bounding rect (GetWindowRect): 0.0 <= c <= 1.0 is normalized ratio (1.0 = 100% edge); c > 1.0 is physical pixels. Clicks outside window bounds fail by default unless allow_outside=true, and return hit_test diagnostics. Example: [{\"type\":\"click\",\"x\":120,\"y\":60},{\"type\":\"type\",\"text\":\"hello\"},{\"type\":\"hotkey\",\"keys\":[\"ctrl\",\"s\"]},{\"type\":\"wait\",\"ms\":200},{\"type\":\"capture\"}]",
+            description: "Pre-validate and execute a batch of GUI actions on a window (all-or-nothing validation before execution). Coordinates are relative to the full window bounding rect (GetWindowRect): 0.0 <= c <= 1.0 is normalized ratio (1.0 = 100% edge); c > 1.0 is physical pixels. Supports synchronized animation recording via top-level `record` or `record_start`/`record_stop` actions, plus `hover` for pointer-over transitions. Example: [{\"type\":\"hover\",\"element_path\":\"/SubmitBtn\"},{\"type\":\"wait\",\"ms\":300}]",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -107,13 +174,40 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                     },
                     "allow_outside": {
                         "type": "boolean",
-                        "description": "Allow click/drag/scroll coordinates outside the window viewport (default: false)",
+                        "description": "Allow click/hover/drag/scroll coordinates outside the window viewport (default: false)",
                         "default": false
                     },
                     "timeout_ms": {
                         "type": "integer",
                         "description": "Overall batch timeout in milliseconds (default: 30000)",
                         "default": 30000
+                    },
+                    "record": {
+                        "type": "object",
+                        "description": "Optional synchronized animation recording wrapping the entire action batch (captures baseline pre_roll before actions[0] and continues through post_roll after the last action).",
+                        "additionalProperties": false,
+                        "properties": {
+                            "enabled": { "type": "boolean", "default": true },
+                            "fps": { "type": "integer", "default": 30 },
+                            "pre_roll_ms": { "type": "integer", "default": 50 },
+                            "post_roll_ms": { "type": "integer", "default": 600 },
+                            "max_edge": { "type": "integer", "default": 1024 },
+                            "crop_region": {
+                                "type": "array",
+                                "items": { "type": "integer" },
+                                "minItems": 4,
+                                "maxItems": 4
+                            },
+                            "output_mode": {
+                                "type": "string",
+                                "enum": ["both", "mp4", "filmstrip", "frames"],
+                                "default": "both"
+                            },
+                            "filmstrip_frames": { "type": "integer", "default": 9 },
+                            "save_dir": { "type": "string" },
+                            "save_prefix": { "type": "string" },
+                            "backend": { "type": "string", "enum": ["auto", "wgc", "gdi"], "default": "auto" }
+                        }
                     },
                     "actions": {
                         "type": "array",
@@ -126,20 +220,20 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                             "properties": {
                                 "type": {
                                     "type": "string",
-                                    "enum": ["click", "type", "hotkey", "drag", "scroll", "wait", "capture"],
+                                    "enum": ["click", "hover", "type", "hotkey", "drag", "scroll", "wait", "capture", "record_start", "record_stop"],
                                     "description": "Action kind"
                                 },
                                 "x": {
                                     "type": "number",
-                                    "description": "Used by type=click (required unless element_path set) and type=scroll (optional). 0.0..=1.0 = normalized window ratio; >1.0 = window-relative physical pixels."
+                                    "description": "Used by type=click/hover (required unless element_path set) and type=scroll (optional). 0.0..=1.0 = normalized window ratio; >1.0 = window-relative physical pixels."
                                 },
                                 "y": {
                                     "type": "number",
-                                    "description": "Used by type=click (required unless element_path set) and type=scroll (optional). 0.0..=1.0 = normalized window ratio; >1.0 = window-relative physical pixels."
+                                    "description": "Used by type=click/hover (required unless element_path set) and type=scroll (optional). 0.0..=1.0 = normalized window ratio; >1.0 = window-relative physical pixels."
                                 },
                                 "element_path": {
                                     "type": "string",
-                                    "description": "Used by type=click (alternative to x/y): UIA node path or AutomationId to click at its onscreen center."
+                                    "description": "Used by type=click/hover (alternative to x/y): UIA node path or AutomationId to target at its onscreen center."
                                 },
                                 "button": {
                                     "type": "string",
@@ -154,7 +248,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                                 },
                                 "allow_outside": {
                                     "type": "boolean",
-                                    "description": "Used by type=click/drag/scroll: override batch allow_outside for this action"
+                                    "description": "Used by type=click/hover/drag/scroll: override batch allow_outside for this action"
                                 },
                                 "text": {
                                     "type": "string",
@@ -221,7 +315,47 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                                     "items": { "type": "integer" },
                                     "minItems": 4,
                                     "maxItems": 4,
-                                    "description": "Used by type=capture (optional): [x, y, width, height] in window-relative physical pixels"
+                                    "description": "Used by type=capture or type=record_start (optional): [x, y, width, height] in window-relative physical pixels"
+                                },
+                                "fps": {
+                                    "type": "integer",
+                                    "default": 30,
+                                    "description": "Used by type=record_start: target fps (5..60)"
+                                },
+                                "max_edge": {
+                                    "type": "integer",
+                                    "default": 1024,
+                                    "description": "Used by type=record_start: max longest edge in pixels"
+                                },
+                                "output_mode": {
+                                    "type": "string",
+                                    "enum": ["both", "mp4", "filmstrip", "frames"],
+                                    "default": "both",
+                                    "description": "Used by type=record_start"
+                                },
+                                "filmstrip_frames": {
+                                    "type": "integer",
+                                    "default": 9,
+                                    "description": "Used by type=record_start"
+                                },
+                                "save_dir": {
+                                    "type": "string",
+                                    "description": "Used by type=record_start"
+                                },
+                                "save_prefix": {
+                                    "type": "string",
+                                    "description": "Used by type=record_start"
+                                },
+                                "backend": {
+                                    "type": "string",
+                                    "enum": ["auto", "wgc", "gdi"],
+                                    "default": "auto",
+                                    "description": "Used by type=record_start"
+                                },
+                                "post_roll_ms": {
+                                    "type": "integer",
+                                    "default": 0,
+                                    "description": "Used by type=record_stop: extra milliseconds to keep recording before finalizing"
                                 }
                             }
                         }
@@ -289,7 +423,7 @@ pub async fn handle_request(req: JsonRpcRequest) -> Option<JsonRpcResponse> {
                         "name": "winpilot-mcp",
                         "version": env!("CARGO_PKG_VERSION")
                     },
-                    "instructions": "Use winpilot-mcp (gui_controller) proactively whenever developing, modifying, or debugging Windows desktop/GUI applications (WPF, WinUI, Avalonia, WinForms, Qt, Tauri, Electron, etc.) to launch, inspect UI Automation trees, interact with controls, capture screenshots, and verify visual/functional correctness before reporting completion."
+                    "instructions": "Use winpilot-mcp (gui_controller) proactively whenever developing, modifying, or debugging Windows desktop/GUI applications (WPF, WinUI, Avalonia, WinForms, Qt, Tauri, Electron, etc.) to launch, inspect UI Automation trees, interact with controls, capture screenshots, record animations/transitions (via gui_record or gui_act with record/hover), and verify visual/functional correctness before reporting completion."
                 }),
             ))
         }
@@ -343,6 +477,7 @@ async fn dispatch_tool(name: String, arguments: Option<Value>) -> ToolCallResult
         "gui_list_windows" => tools::list_windows::run(arguments),
         "gui_inspect_window" => tools::inspect::run(arguments.unwrap_or(Value::Null)),
         "gui_capture" => tools::capture::run(arguments.unwrap_or(Value::Null)),
+        "gui_record" => tools::record::run(arguments.unwrap_or(Value::Null)),
         "gui_act" => tools::act::run(arguments.unwrap_or(Value::Null)),
         "gui_close_window" => tools::close::run(arguments.unwrap_or(Value::Null)),
         unknown => Err(anyhow::anyhow!("Unknown tool: {unknown}")),
@@ -382,9 +517,14 @@ mod tests {
         };
         let list_resp = handle_request(list_req).await.expect("should respond");
         let tools = list_resp.result.unwrap()["tools"].as_array().unwrap().clone();
-        assert_eq!(tools.len(), 5);
+        assert_eq!(tools.len(), 6);
+
+        let rec_tool = tools.iter().find(|t| t["name"] == "gui_record").unwrap();
+        assert!(rec_tool["inputSchema"]["properties"]["duration_ms"].is_object());
+        assert!(rec_tool["inputSchema"]["properties"]["output_mode"].is_object());
 
         let act_tool = tools.iter().find(|t| t["name"] == "gui_act").unwrap();
+        assert!(act_tool["inputSchema"]["properties"]["record"].is_object());
         let props = &act_tool["inputSchema"]["properties"]["actions"]["items"]["properties"];
         assert!(props["x"].is_object());
         assert!(props["y"].is_object());

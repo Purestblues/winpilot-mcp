@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.4.0 (2026-11-20)
+
+- **Dynamic Animation & Transition Verification (`gui_record` & `gui_act` Sync Recording)**:
+  - Added `gui_record` MCP tool to capture window animations/transitions at 5–60 fps using native **Windows Graphics Capture (WGC + D3D11)** with automatic **GDI memory-buffered fallback** and zero external binary dependencies.
+  - Added dual output encoding: native **H.264 MP4** via Windows Media Foundation (`IMFSinkWriter`) and/or an **annotated timestamped filmstrip contact sheet** (`#1 +0ms`, `#2 +186ms +1.4%`, etc.) rendered with a built-in pixel bitmap font into a dedicated header bar above each tile.
+  - Added `motion` timing metrics (`frames_captured`, `unique_frames`, `actual_fps`, `first_change_ms`, `last_change_ms`, `peak_motion_ms`, `peak_change_percent`, `static_ratio`).
+  - Enhanced `gui_act` with `hover` action, batch-level `record` wrapper (`pre_roll_ms` / `post_roll_ms`), and inline `record_start` / `record_stop` actions so short UI transitions are captured from frame 0 without inter-call latency.
+  - Updated `gui-verify` skill and MCP `instructions` for animation verification workflows.
+
 ## v0.3.1 (2026-11-14)
 
 - **Proactive Agent Discovery & Triggering**:

@@ -12,7 +12,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$PackageVersion = "0.3.0"
+$PackageVersion = "0.4.0"
 $Timestamp = Get-Date -Format "yyyyMMddHHmmss"
 $GuiAgentRoot = Join-Path $HOME ".winpilot"
 $TargetBinDir = Join-Path $GuiAgentRoot "bin"

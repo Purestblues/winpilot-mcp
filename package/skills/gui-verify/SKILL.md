@@ -27,8 +27,12 @@ description: 当创建、修改或修复任何 Windows 桌面/GUI 应用代码�
      - `coord > 1.0` 视为窗口内物理像素偏移。
    - 点击坐标默认不允许落在窗口视口外（会直接报错阻止误点其他窗口，除非显式传 `allow_outside: true`）；也支持直接在 `click` 中传 `element_path` 按节点中心点击，并在返回结果中查看 `hit_tests` 诊断实际命中的控件。
 
-4. **执行测试场景（批处理）**：
-   - 使用 `gui_act` 一次传入动作链（`click` -> `type` -> `hotkey` -> `wait` -> `capture`）。
+4. **执行测试场景（批处理 & 动态动效验证）**：
+   - 使用 `gui_act` 一次传入动作链（`click` -> `hover` -> `type` -> `hotkey` -> `wait` -> `capture`）。
+   - **验证动态动效（推荐）**：
+     - **交互触发的动效**（按钮点击波纹、弹窗淡入、抽屉滑出、Tooltip 悬停展开）：直接在 `gui_act` 中传入顶层 `record: { "fps": 30, "pre_roll_ms": 50, "post_roll_ms": 600, "output_mode": "both" }`，或在动作序列中穿插 `record_start` / `record_stop`，即可在触发动作前抓取基准帧并零延迟录制整段过渡动画（支持使用 `hover` 触发悬停态动效）。
+     - **持续性动效**（Loading 动画、骨架屏、自动轮播、滚动惯性）：调用 `gui_record` 录制指定时长（默认 `1500ms`、`30fps`）。
+     - `gui_record` 与 `gui_act` 录制默认同时输出 **H.264 MP4 视频**（`mp4_path`）与**带毫秒时间戳的序列拼图**（`filmstrip_path`，如 `+0ms`、`+120ms`），并附带 `motion` 像素变化指标（`first_change_ms`、`last_change_ms`、`peak_motion_ms`、`static_ratio`）；若当前宿主仅支持图片，请直接读取 `filmstrip_path` 或传 `output_mode: "filmstrip"`。
    - **全有或全无预校验**：`gui_act` 会在执行任何动作前先校验整批 `actions`；任一项非法时整批都不会执行，并精确报错到 `actions[i]` 索引。
    - `type` 默认采用 `type_mode: "auto"`：优先通过 UIA `ValuePattern`（空输入框）或在中文等 CJK 输入法布局下自动通过剪贴板安全注入（自动保存并恢复原剪贴板），也可显式指定 `"value"` / `"keys"` / `"paste"`。
 

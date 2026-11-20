@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.4.0 (2026-11-20)
+
+- **新增动态动效录制与校验能力（`gui_record` 与 `gui_act` 动作同步录制）**：
+  - 新增 `gui_record` 工具：基于 Windows 原生 **Windows Graphics Capture (WGC + D3D11)** 结合**内存缓冲 GDI 降级引擎**，以 5–60fps 高速采集窗口动画（零外部依赖，无需 `ffmpeg.exe`）。
+  - 双模态输出：通过 Windows Media Foundation (`IMFSinkWriter`) 原生编码 **H.264 MP4**，并可生成带**顶部毫秒时间戳标题条的序列拼图（Filmstrip Contact Sheet）**，同时兼容视频宿主与纯图片宿主。
+  - 返回像素变化统计指标 `motion`（`first_change_ms`、`last_change_ms`、`peak_motion_ms`、`peak_change_percent`、`static_ratio`）。
+  - 增强 `gui_act`：新增 `hover` 悬停动作、顶层 `record` 同步包裹配置（`pre_roll_ms` / `post_roll_ms`）及序列内 `record_start` / `record_stop` 节点，动作触发前自动锁定基准帧。
+  - 同步更新 `gui-verify` Skill 与服务端 `instructions`。
+
 ## v0.3.1 (2026-11-14)
 
 - **增强 Agent 自动按需触发能力**：

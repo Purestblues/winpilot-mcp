@@ -5,12 +5,55 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::HWND;
 
 use crate::win32::capture::{capture_window, CaptureResult};
+use crate::win32::encoder::{OutputMode, RecordResult};
 use crate::win32::input::{
-    check_failsafe_corner, click, click_screen_point, drag, scroll, send_hotkey,
-    type_text_with_mode, MouseButton, TypeMode,
+    check_failsafe_corner, click, click_screen_point, drag, hover, move_mouse, scroll,
+    send_hotkey, type_text_with_mode, MouseButton, TypeMode,
 };
+use crate::win32::record::{CaptureBackend, RecordOptions, RecordingSession};
 use crate::win32::uia::{hit_test_point, resolve_element_center, HitTestInfo};
 use crate::win32::window::{find_window, focus_window, get_window_rect};
+
+#[derive(Debug, Deserialize)]
+pub struct BatchRecordConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_record_fps")]
+    pub fps: u32,
+    #[serde(default = "default_pre_roll_ms")]
+    pub pre_roll_ms: u64,
+    #[serde(default = "default_post_roll_ms")]
+    pub post_roll_ms: u64,
+    #[serde(default = "default_max_edge")]
+    pub max_edge: u32,
+    #[serde(default)]
+    pub crop_region: Option<[i32; 4]>,
+    #[serde(default)]
+    pub output_mode: OutputMode,
+    #[serde(default = "default_filmstrip_frames")]
+    pub filmstrip_frames: usize,
+    #[serde(default)]
+    pub save_dir: Option<String>,
+    #[serde(default)]
+    pub save_prefix: Option<String>,
+    #[serde(default)]
+    pub backend: CaptureBackend,
+}
+
+impl BatchRecordConfig {
+    fn to_record_options(&self) -> RecordOptions {
+        RecordOptions {
+            fps: self.fps.clamp(5, 60),
+            max_edge: self.max_edge.clamp(256, 1920),
+            crop_region: self.crop_region,
+            output_mode: self.output_mode,
+            filmstrip_frames: self.filmstrip_frames.clamp(2, 24),
+            save_dir: self.save_dir.clone(),
+            save_prefix: self.save_prefix.clone(),
+            backend: self.backend,
+        }
+    }
+}
 
 #[derive(Debug, Deserialize)]
 pub struct ActArgs {
@@ -21,6 +64,8 @@ pub struct ActArgs {
     pub allow_outside: bool,
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
+    #[serde(default)]
+    pub record: Option<BatchRecordConfig>,
     pub actions: Vec<Value>,
 }
 
@@ -30,6 +75,26 @@ fn default_true() -> bool {
 
 fn default_timeout_ms() -> u64 {
     30_000
+}
+
+fn default_record_fps() -> u32 {
+    30
+}
+
+fn default_pre_roll_ms() -> u64 {
+    50
+}
+
+fn default_post_roll_ms() -> u64 {
+    600
+}
+
+fn default_max_edge() -> u32 {
+    1024
+}
+
+fn default_filmstrip_frames() -> usize {
+    9
 }
 
 #[derive(Debug, Deserialize)]
@@ -46,6 +111,16 @@ pub enum Action {
         button: Option<String>,
         #[serde(default)]
         double: bool,
+        #[serde(default)]
+        allow_outside: Option<bool>,
+    },
+    Hover {
+        #[serde(default)]
+        x: Option<f64>,
+        #[serde(default)]
+        y: Option<f64>,
+        #[serde(default)]
+        element_path: Option<String>,
         #[serde(default)]
         allow_outside: Option<bool>,
     },
@@ -90,6 +165,28 @@ pub enum Action {
         #[serde(default)]
         crop_region: Option<[i32; 4]>,
     },
+    RecordStart {
+        #[serde(default = "default_record_fps")]
+        fps: u32,
+        #[serde(default = "default_max_edge")]
+        max_edge: u32,
+        #[serde(default)]
+        crop_region: Option<[i32; 4]>,
+        #[serde(default)]
+        output_mode: OutputMode,
+        #[serde(default = "default_filmstrip_frames")]
+        filmstrip_frames: usize,
+        #[serde(default)]
+        save_dir: Option<String>,
+        #[serde(default)]
+        save_prefix: Option<String>,
+        #[serde(default)]
+        backend: CaptureBackend,
+    },
+    RecordStop {
+        #[serde(default)]
+        post_roll_ms: u64,
+    },
 }
 
 fn default_drag_steps() -> u32 {
@@ -117,14 +214,39 @@ struct ActSummary {
     hit_tests: Vec<ClickHitResult>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     captures: Vec<CaptureResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recording: Option<RecordResult>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    recordings: Vec<RecordResult>,
 }
 
-fn validate_actions(raw_actions: Vec<Value>) -> Result<Vec<Action>> {
+fn validate_point_target(
+    idx: usize,
+    kind: &str,
+    x: &Option<f64>,
+    y: &Option<f64>,
+    element_path: &Option<String>,
+) -> Result<()> {
+    let has_path = element_path.as_deref().is_some_and(|s| !s.trim().is_empty());
+    if !has_path {
+        match (x, y) {
+            (Some(xv), Some(yv)) if xv.is_finite() && yv.is_finite() => {}
+            _ => {
+                bail!("actions[{idx}]: {kind} requires finite x and y, or element_path");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_actions(raw_actions: Vec<Value>, has_batch_record: bool) -> Result<Vec<Action>> {
     if raw_actions.is_empty() {
         bail!("actions array must not be empty");
     }
 
     let mut validated = Vec::with_capacity(raw_actions.len());
+    let mut active_recording = false;
+
     for (idx, val) in raw_actions.into_iter().enumerate() {
         if !val.is_object() {
             bail!("actions[{idx}]: expected an action object");
@@ -146,17 +268,17 @@ fn validate_actions(raw_actions: Vec<Value>) -> Result<Vec<Action>> {
                 button,
                 ..
             } => {
-                let has_path = element_path.as_deref().is_some_and(|s| !s.trim().is_empty());
-                if !has_path {
-                    match (x, y) {
-                        (Some(xv), Some(yv)) if xv.is_finite() && yv.is_finite() => {}
-                        _ => {
-                            bail!("actions[{idx}]: click requires finite x and y, or element_path");
-                        }
-                    }
-                }
+                validate_point_target(idx, "click", x, y, element_path)?;
                 MouseButton::parse(button.as_deref())
                     .map_err(|e| anyhow::anyhow!("actions[{idx}].button: {e}"))?;
+            }
+            Action::Hover {
+                x,
+                y,
+                element_path,
+                ..
+            } => {
+                validate_point_target(idx, "hover", x, y, element_path)?;
             }
             Action::Hotkey { keys } => {
                 if keys.is_empty() {
@@ -179,17 +301,74 @@ fn validate_actions(raw_actions: Vec<Value>) -> Result<Vec<Action>> {
                     bail!("actions[{idx}]: scroll requires non-zero delta_y or delta_x");
                 }
             }
+            Action::RecordStart { crop_region, .. } => {
+                if has_batch_record {
+                    bail!("actions[{idx}]: cannot mix record_start with batch-level record config");
+                }
+                if active_recording {
+                    bail!("actions[{idx}]: record_start called while a recording is already active");
+                }
+                if let Some([_, _, cw, ch]) = crop_region {
+                    if *cw <= 0 || *ch <= 0 {
+                        bail!("actions[{idx}].crop_region: width and height must be positive");
+                    }
+                }
+                active_recording = true;
+            }
+            Action::RecordStop { .. } => {
+                if has_batch_record {
+                    bail!("actions[{idx}]: cannot mix record_stop with batch-level record config");
+                }
+                if !active_recording {
+                    bail!("actions[{idx}]: record_stop called without an active record_start");
+                }
+                active_recording = false;
+            }
             _ => {}
         }
 
         validated.push(action);
     }
+
+    if active_recording {
+        bail!("actions: unclosed record_start without matching record_stop");
+    }
+
     Ok(validated)
+}
+
+fn execute_pointer_target<F>(
+    idx: usize,
+    hwnd: HWND,
+    x: Option<f64>,
+    y: Option<f64>,
+    element_path: Option<&str>,
+    allow_outside: bool,
+    on_screen_point: F,
+    on_relative_coords: impl FnOnce(HWND, f64, f64, bool) -> Result<(i32, i32, i32, i32)>,
+) -> Result<(i32, i32, i32, i32, [i32; 4])>
+where
+    F: FnOnce(i32, i32) -> Result<()>,
+{
+    let win_rect = get_window_rect(hwnd)?;
+    let (sx, sy, rx, ry) = if let Some(ep) = element_path.filter(|s| !s.trim().is_empty()) {
+        let (rx, ry) = resolve_element_center(hwnd, win_rect, ep)
+            .map_err(|e| anyhow::anyhow!("actions[{idx}]: {e}"))?;
+        let sx = win_rect[0] + rx;
+        let sy = win_rect[1] + ry;
+        on_screen_point(sx, sy).map_err(|e| anyhow::anyhow!("actions[{idx}]: {e}"))?;
+        (sx, sy, rx, ry)
+    } else {
+        on_relative_coords(hwnd, x.unwrap_or(0.0), y.unwrap_or(0.0), allow_outside)
+            .map_err(|e| anyhow::anyhow!("actions[{idx}]: {e}"))?
+    };
+    Ok((sx, sy, rx, ry, win_rect))
 }
 
 pub fn run(args: Value) -> Result<String> {
     let parsed: ActArgs = serde_json::from_value(args)?;
-    let actions = validate_actions(parsed.actions)?;
+    let batch_record_opts = parsed.record.as_ref().filter(|r| r.enabled);
+    let actions = validate_actions(parsed.actions, batch_record_opts.is_some())?;
 
     let info = find_window(&parsed.window_title)?;
     let hwnd = HWND(info.hwnd_raw as *mut _);
@@ -200,10 +379,24 @@ pub fn run(args: Value) -> Result<String> {
 
     let timeout = Duration::from_millis(parsed.timeout_ms.clamp(500, 120_000));
     let start = Instant::now();
+
+    let mut batch_session = if let Some(cfg) = batch_record_opts {
+        let sess = RecordingSession::start(hwnd, cfg.to_record_options())?;
+        if cfg.pre_roll_ms > 0 {
+            let pre = Duration::from_millis(cfg.pre_roll_ms.min(2000));
+            std::thread::sleep(pre);
+        }
+        Some(sess)
+    } else {
+        None
+    };
+
+    let mut active_session: Option<RecordingSession> = None;
     let mut last_target: Option<(i32, i32)> = None;
     let mut executed = 0usize;
     let mut hit_tests = Vec::new();
     let mut captures = Vec::new();
+    let mut recordings = Vec::new();
 
     for (idx, action) in actions.iter().enumerate() {
         if start.elapsed() > timeout {
@@ -228,26 +421,41 @@ pub fn run(args: Value) -> Result<String> {
             } => {
                 let btn = MouseButton::parse(button.as_deref())?;
                 let allow_out = allow_outside.unwrap_or(parsed.allow_outside);
-                let win_rect = get_window_rect(hwnd)?;
-                let (sx, sy, rx, ry) = if let Some(ep) = element_path.as_deref().filter(|s| !s.trim().is_empty()) {
-                    let (rx, ry) = resolve_element_center(hwnd, win_rect, ep)
-                        .map_err(|e| anyhow::anyhow!("actions[{idx}]: {e}"))?;
-                    let sx = win_rect[0] + rx;
-                    let sy = win_rect[1] + ry;
-                    click_screen_point(sx, sy, btn, *double)
-                        .map_err(|e| anyhow::anyhow!("actions[{idx}]: {e}"))?;
-                    (sx, sy, rx, ry)
-                } else {
-                    click(
-                        hwnd,
-                        x.unwrap_or(0.0),
-                        y.unwrap_or(0.0),
-                        btn,
-                        *double,
-                        allow_out,
-                    )
-                    .map_err(|e| anyhow::anyhow!("actions[{idx}]: {e}"))?
-                };
+                let (sx, sy, rx, ry, win_rect) = execute_pointer_target(
+                    idx,
+                    hwnd,
+                    *x,
+                    *y,
+                    element_path.as_deref(),
+                    allow_out,
+                    |px, py| click_screen_point(px, py, btn, *double),
+                    |h, cx, cy, ao| click(h, cx, cy, btn, *double, ao),
+                )?;
+                last_target = Some((sx, sy));
+                let hit = hit_test_point(sx, sy, win_rect[0], win_rect[1]);
+                hit_tests.push(ClickHitResult {
+                    action_index: idx,
+                    point: [rx, ry],
+                    hit_test: hit,
+                });
+            }
+            Action::Hover {
+                x,
+                y,
+                element_path,
+                allow_outside,
+            } => {
+                let allow_out = allow_outside.unwrap_or(parsed.allow_outside);
+                let (sx, sy, rx, ry, win_rect) = execute_pointer_target(
+                    idx,
+                    hwnd,
+                    *x,
+                    *y,
+                    element_path.as_deref(),
+                    allow_out,
+                    move_mouse,
+                    hover,
+                )?;
                 last_target = Some((sx, sy));
                 let hit = hit_test_point(sx, sy, win_rect[0], win_rect[1]);
                 hit_tests.push(ClickHitResult {
@@ -304,10 +512,60 @@ pub fn run(args: Value) -> Result<String> {
                     .map_err(|e| anyhow::anyhow!("actions[{idx}]: {e}"))?;
                 captures.push(cap);
             }
+            Action::RecordStart {
+                fps,
+                max_edge,
+                crop_region,
+                output_mode,
+                filmstrip_frames,
+                save_dir,
+                save_prefix,
+                backend,
+            } => {
+                let opts = RecordOptions {
+                    fps: (*fps).clamp(5, 60),
+                    max_edge: (*max_edge).clamp(256, 1920),
+                    crop_region: *crop_region,
+                    output_mode: *output_mode,
+                    filmstrip_frames: (*filmstrip_frames).clamp(2, 24),
+                    save_dir: save_dir.clone(),
+                    save_prefix: save_prefix.clone(),
+                    backend: *backend,
+                };
+                let sess = RecordingSession::start(hwnd, opts)
+                    .map_err(|e| anyhow::anyhow!("actions[{idx}]: {e}"))?;
+                active_session = Some(sess);
+            }
+            Action::RecordStop { post_roll_ms } => {
+                if *post_roll_ms > 0 {
+                    let remaining = timeout.saturating_sub(start.elapsed());
+                    let sleep_for = Duration::from_millis((*post_roll_ms).min(10_000)).min(remaining);
+                    std::thread::sleep(sleep_for);
+                }
+                if let Some(sess) = active_session.take() {
+                    let res = sess
+                        .stop_and_encode()
+                        .map_err(|e| anyhow::anyhow!("actions[{idx}]: {e}"))?;
+                    recordings.push(res);
+                }
+            }
         }
 
         executed += 1;
     }
+
+    let recording = if let Some(sess) = batch_session.take() {
+        if let Some(cfg) = batch_record_opts {
+            if cfg.post_roll_ms > 0 {
+                let remaining = timeout.saturating_sub(start.elapsed());
+                let sleep_for = Duration::from_millis(cfg.post_roll_ms.min(10_000)).min(remaining);
+                std::thread::sleep(sleep_for);
+            }
+        }
+        Some(sess.stop_and_encode()?)
+    } else {
+        None
+    };
 
     let summary = ActSummary {
         status: "ok",
@@ -315,6 +573,8 @@ pub fn run(args: Value) -> Result<String> {
         executed,
         hit_tests,
         captures,
+        recording,
+        recordings,
     };
     Ok(serde_json::to_string(&summary)?)
 }
@@ -330,16 +590,43 @@ mod tests {
             json!({"type": "type", "text": "hello"}),
             json!({"type": "bogus"}),
         ];
-        let err = validate_actions(bad).unwrap_err().to_string();
+        let err = validate_actions(bad, false).unwrap_err().to_string();
         assert!(err.starts_with("actions[1].type:"), "unexpected err: {err}");
 
         let missing = vec![json!({"type": "type"})];
-        let err2 = validate_actions(missing).unwrap_err().to_string();
+        let err2 = validate_actions(missing, false).unwrap_err().to_string();
         assert!(err2.starts_with("actions[0]:"), "unexpected err: {err2}");
         assert!(err2.contains("missing field `text`"));
 
         let bad_click = vec![json!({"type": "click"})];
-        let err3 = validate_actions(bad_click).unwrap_err().to_string();
+        let err3 = validate_actions(bad_click, false).unwrap_err().to_string();
         assert!(err3.starts_with("actions[0]:"), "unexpected err: {err3}");
+
+        let bad_hover = vec![json!({"type": "hover"})];
+        let err4 = validate_actions(bad_hover, false).unwrap_err().to_string();
+        assert!(err4.starts_with("actions[0]:"), "unexpected err: {err4}");
+    }
+
+    #[test]
+    fn test_validate_record_pairing_and_batch_conflict() {
+        let unclosed = vec![json!({"type": "record_start"})];
+        assert!(validate_actions(unclosed, false).is_err());
+
+        let orphan_stop = vec![json!({"type": "record_stop"})];
+        assert!(validate_actions(orphan_stop, false).is_err());
+
+        let conflict = vec![
+            json!({"type": "record_start"}),
+            json!({"type": "record_stop"}),
+        ];
+        assert!(validate_actions(conflict, true).is_err());
+
+        let valid = vec![
+            json!({"type": "record_start", "fps": 30}),
+            json!({"type": "hover", "x": 0.5, "y": 0.5}),
+            json!({"type": "wait", "ms": 200}),
+            json!({"type": "record_stop", "post_roll_ms": 100}),
+        ];
+        assert!(validate_actions(valid, false).is_ok());
     }
 }
