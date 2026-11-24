@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.5.0 (2026-11-24)
+
+- **新增内嵌探针视频与模型视频模态探测（`gui_probe_video`）**：
+  - 在可执行文件包体内嵌一段 1.5 秒确定性 H.264 测试视频（`assets/video_probe.mp4`），零外部文件依赖。
+  - 按优先级判定模型视频能力：若通过参数、`initialize` 扩展字段、环境变量（`WINPILOT_VIDEO_CAPABILITY`）或配置文件（`winpilot_config.json`）已声明模态能力则跳过实测；未声明时默认通过本地路径（并可选 MCP `EmbeddedResource` 备选策略）发送测试视频校验时间维度识别能力。
+- **新增视频等级预设与低开销高细节编码优化**：
+  - 为 `gui_record` 与 `gui_act` 新增 `quality` 预设档位：`high`（`1440px`/`60fps` 细致打磨）、`medium`（`1024px`/`30fps` 日常开发默认）、`low`（`720px`/`15fps` 快速原型）。
+  - WGC/GDI 采集循环增加原始像素零变化跳过逻辑，静止画面跳过 CPU 缩放；MP4 编码启用质量优先 VBR、H.264 Main Profile 与静态帧时长合并，在显著减小体积的同时完整保留动效细节。
+- **能力感知路由与自动退化（`output_mode: "auto"`）**：
+  - `gui_record` 与 `gui_act` 默认启用 `output_mode: "auto"`：支持视频时输出紧凑 H.264 MP4，不支持时自动退化至现有的 `filmstrip` 连续截图方案，未声明且未探测时在执行动作前提前返回 `probe_required`。
+- **GitHub Releases 更新通道检测与自动热替换升级（`gui_check_update`）**：
+  - 基于 Windows 原生 **WinHTTP** 实现零外部依赖的稳定版更新检测（优先查询 `Purestblues/winpilot-mcp` Releases API，触发限流时自动退化为 `/releases/latest` 跳转解析）。
+  - 支持 `initialize` 非阻塞后台 24h 缓存检测、MCP 工具 `gui_check_update`、命令行 `--check-update` / `--self-update` 以及 `install.ps1 -CheckUpdate` / `-Update`，支持自动下载最新 `.zip`、校验 `SHA256SUMS.txt` 并以 `.old.<timestamp>` 方式热替换运行中的二进制。
+
 ## v0.4.0 (2026-11-20)
 
 - **新增动态动效录制与校验能力（`gui_record` 与 `gui_act` 动作同步录制）**：

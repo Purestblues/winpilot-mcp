@@ -31,8 +31,9 @@ use windows::Win32::UI::WindowsAndMessaging::IsIconic;
 
 use super::capture::capture_hwnd_bgra;
 use super::encoder::{
-    analyze_motion, crop_and_scale_bgra, encode_mp4, resolve_output_stem, save_individual_frames,
-    write_filmstrip, OutputMode, RawFrame, RecordResult, RecordedSample,
+    analyze_motion, crop_and_scale_bgra, encode_mp4_with_preset, resolve_output_stem,
+    save_individual_frames, write_filmstrip, OutputMode, QualityPreset, RawFrame, RecordResult,
+    RecordedSample,
 };
 use super::window::{find_window, get_window_rect};
 
@@ -40,6 +41,7 @@ use super::window::{find_window, get_window_rect};
 pub struct RecordOptions {
     pub fps: u32,
     pub max_edge: u32,
+    pub quality: QualityPreset,
     pub crop_region: Option<[i32; 4]>,
     pub output_mode: OutputMode,
     pub filmstrip_frames: usize,
@@ -51,10 +53,11 @@ pub struct RecordOptions {
 impl Default for RecordOptions {
     fn default() -> Self {
         Self {
-            fps: 30,
-            max_edge: 1024,
+            fps: QualityPreset::Medium.default_fps(),
+            max_edge: QualityPreset::Medium.default_max_edge(),
+            quality: QualityPreset::Medium,
             crop_region: None,
-            output_mode: OutputMode::Both,
+            output_mode: OutputMode::Auto,
             filmstrip_frames: 9,
             save_dir: None,
             save_prefix: None,
@@ -233,20 +236,29 @@ fn finalize_recording(output: CaptureThreadOutput, opts: &RecordOptions) -> Resu
         .unwrap_or("record");
     let stem = resolve_output_stem(opts.save_dir.as_deref(), prefix)?;
 
-    let want_mp4 = matches!(opts.output_mode, OutputMode::Both | OutputMode::Mp4);
-    let want_strip = matches!(opts.output_mode, OutputMode::Both | OutputMode::Filmstrip);
-    let want_frames = matches!(opts.output_mode, OutputMode::Frames);
+    let effective_mode = match opts.output_mode {
+        OutputMode::Auto => OutputMode::Mp4,
+        other => other,
+    };
+
+    let want_mp4 = matches!(effective_mode, OutputMode::Both | OutputMode::Mp4);
+    let want_strip = matches!(effective_mode, OutputMode::Both | OutputMode::Filmstrip);
+    let want_frames = matches!(effective_mode, OutputMode::Frames);
 
     let mut mp4_path = None;
+    let mut mp4_size_bytes = None;
     let mut filmstrip_path = None;
     let mut frame_paths = Vec::new();
 
     if want_mp4 {
         let path = stem.with_extension("mp4");
-        match encode_mp4(&output.samples, opts.fps.clamp(5, 60), &path) {
-            Ok(p) => mp4_path = Some(p),
+        match encode_mp4_with_preset(&output.samples, opts.fps.clamp(5, 60), opts.quality, &path) {
+            Ok(p) => {
+                mp4_size_bytes = std::fs::metadata(&path).ok().map(|m| m.len());
+                mp4_path = Some(p);
+            }
             Err(e) => {
-                notes.push(format!("MP4 encoding failed ({e}); check filmstrip output"));
+                notes.push(format!("MP4 encoding failed ({e}); degrading to filmstrip output"));
             }
         }
     }
@@ -265,13 +277,22 @@ fn finalize_recording(output: CaptureThreadOutput, opts: &RecordOptions) -> Resu
         frame_paths = save_individual_frames(&output.samples, opts.filmstrip_frames, &stem)?;
     }
 
+    let final_mode = if want_mp4 && mp4_path.is_none() {
+        OutputMode::Filmstrip
+    } else {
+        effective_mode
+    };
+
     Ok(RecordResult {
         status: "ok",
         backend: output.backend,
+        quality: opts.quality,
+        output_mode: final_mode,
         width: out_w,
         height: out_h,
         original_size: output.original_size,
         mp4_path,
+        mp4_size_bytes,
         filmstrip_path,
         frame_paths,
         motion,
@@ -288,7 +309,10 @@ fn capture_loop(
     let hwnd = HWND(hwnd_raw as *mut _);
     let [_, _, init_w, init_h] = get_window_rect(hwnd)?;
     let original_size = [init_w.max(1) as u32, init_h.max(1) as u32];
-    let even_dims = matches!(opts.output_mode, OutputMode::Both | OutputMode::Mp4);
+    let even_dims = matches!(
+        opts.output_mode,
+        OutputMode::Auto | OutputMode::Both | OutputMode::Mp4
+    );
     let fps = opts.fps.clamp(5, 60);
     let interval = Duration::from_secs_f64(1.0 / fps as f64);
 
@@ -340,6 +364,9 @@ struct WgcState {
     item_size: SizeInt32,
     staging: Option<(u32, u32, ID3D11Texture2D)>,
     frame_arrived: Arc<AtomicBool>,
+    scratch_bgra: Vec<u8>,
+    prev_raw_bgra: Vec<u8>,
+    prev_raw_dims: (u32, u32),
 }
 
 impl Drop for WgcState {
@@ -424,15 +451,20 @@ fn init_wgc(hwnd: HWND) -> Result<WgcState> {
         item_size,
         staging: None,
         frame_arrived,
+        scratch_bgra: Vec::new(),
+        prev_raw_bgra: Vec::new(),
+        prev_raw_dims: (0, 0),
     })
 }
 
+/// Read WGC frame into reusable `scratch_bgra`; returns `Ok(None)` if pixels are byte-identical
+/// to the previous raw frame (skipping CPU resampling completely on static repaints).
 fn read_wgc_frame_bgra(
     state: &mut WgcState,
     frame: &Direct3D11CaptureFrame,
     opts: &RecordOptions,
     even_dims: bool,
-) -> Result<RawFrame> {
+) -> Result<Option<RawFrame>> {
     let surface = frame.Surface()?;
     let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
     let tex: ID3D11Texture2D = unsafe { access.GetInterface()? };
@@ -477,7 +509,8 @@ fn read_wgc_frame_bgra(
 
     let (_, _, staging_tex) = state.staging.as_ref().unwrap();
     let row_bytes = (copy_w as usize) * 4;
-    let mut bgra = vec![0u8; row_bytes * (copy_h as usize)];
+    let total_bytes = row_bytes * (copy_h as usize);
+    state.scratch_bgra.resize(total_bytes, 0);
 
     unsafe {
         state.d3d_context.CopyResource(staging_tex, &tex);
@@ -491,7 +524,7 @@ fn read_wgc_frame_bgra(
         for row in 0..copy_h as usize {
             let src_row = std::slice::from_raw_parts(src_ptr.add(row * pitch), row_bytes);
             let dst_off = row * row_bytes;
-            bgra[dst_off..dst_off + row_bytes].copy_from_slice(src_row);
+            state.scratch_bgra[dst_off..dst_off + row_bytes].copy_from_slice(src_row);
         }
         state.d3d_context.Unmap(staging_tex, 0);
     }
@@ -500,14 +533,22 @@ fn read_wgc_frame_bgra(
         state.item_size = content_size;
     }
 
-    crop_and_scale_bgra(
-        &bgra,
+    if state.prev_raw_dims == (copy_w, copy_h) && state.prev_raw_bgra == state.scratch_bgra {
+        return Ok(None);
+    }
+
+    let scaled = crop_and_scale_bgra(
+        &state.scratch_bgra,
         copy_w,
         copy_h,
         opts.crop_region,
         opts.max_edge,
         even_dims,
-    )
+    )?;
+
+    state.prev_raw_dims = (copy_w, copy_h);
+    std::mem::swap(&mut state.prev_raw_bgra, &mut state.scratch_bgra);
+    Ok(Some(scaled))
 }
 
 fn drain_latest_wgc_frame(state: &mut WgcState) -> Option<Direct3D11CaptureFrame> {
@@ -535,9 +576,10 @@ fn run_wgc_loop(
     let mut latest_frame: Option<Arc<RawFrame>> = None;
     while Instant::now() < init_deadline && !stop_flag.load(Ordering::Acquire) {
         if let Some(frame) = drain_latest_wgc_frame(&mut state) {
-            let raw = read_wgc_frame_bgra(&mut state, &frame, opts, even_dims)?;
-            latest_frame = Some(Arc::new(raw));
-            break;
+            if let Some(raw) = read_wgc_frame_bgra(&mut state, &frame, opts, even_dims)? {
+                latest_frame = Some(Arc::new(raw));
+                break;
+            }
         }
         thread::sleep(Duration::from_millis(5));
     }
@@ -576,7 +618,7 @@ fn run_wgc_loop(
         }
 
         if let Some(frame) = drain_latest_wgc_frame(&mut state) {
-            if let Ok(raw) = read_wgc_frame_bgra(&mut state, &frame, opts, even_dims) {
+            if let Ok(Some(raw)) = read_wgc_frame_bgra(&mut state, &frame, opts, even_dims) {
                 if raw.width == target_w && raw.height == target_h {
                     current = Arc::new(raw);
                 }
@@ -616,6 +658,8 @@ fn run_gdi_loop(
     )?;
     let target_w = first_scaled.width;
     let target_h = first_scaled.height;
+    let mut prev_raw_bgra = first_bgra;
+    let mut prev_raw_dims = (w, h);
     let mut current = Arc::new(first_scaled);
 
     let start = Instant::now();
@@ -643,16 +687,20 @@ fn run_gdi_loop(
         if let Ok([l, t, cw, ch]) = get_window_rect(hwnd) {
             if cw > 0 && ch > 0 {
                 if let Ok(bgra) = capture_hwnd_bgra(hwnd, l, t, cw, ch) {
-                    if let Ok(scaled) = crop_and_scale_bgra(
-                        &bgra,
-                        cw as u32,
-                        ch as u32,
-                        opts.crop_region,
-                        opts.max_edge,
-                        even_dims,
-                    ) {
-                        if scaled.width == target_w && scaled.height == target_h {
-                            current = Arc::new(scaled);
+                    if prev_raw_dims != (cw, ch) || prev_raw_bgra != bgra {
+                        if let Ok(scaled) = crop_and_scale_bgra(
+                            &bgra,
+                            cw as u32,
+                            ch as u32,
+                            opts.crop_region,
+                            opts.max_edge,
+                            even_dims,
+                        ) {
+                            if scaled.width == target_w && scaled.height == target_h {
+                                current = Arc::new(scaled);
+                            }
+                            prev_raw_bgra = bgra;
+                            prev_raw_dims = (cw, ch);
                         }
                     }
                 }

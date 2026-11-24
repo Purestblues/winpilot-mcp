@@ -8,29 +8,91 @@ use std::fs::File;
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use windows::core::{HSTRING, PCWSTR};
+use windows::core::{GUID, HSTRING, Interface, PCWSTR, VARIANT};
 use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 use windows::Win32::Media::MediaFoundation::{
-    IMFAttributes, IMFMediaBuffer, IMFSample, IMFSinkWriter, MFCreateAttributes,
-    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFCreateSinkWriterFromURL,
+    eAVEncCommonRateControlMode_Quality, eAVEncH264VProfile_Main, ICodecAPI, IMFAttributes,
+    IMFMediaBuffer, IMFSample, IMFSinkWriter, MFCreateAttributes, MFCreateMediaType,
+    MFCreateMemoryBuffer, MFCreateSample, MFCreateSinkWriterFromURL,
     MFFrameRateToAverageTimePerFrame, MFMediaType_Video, MFStartup, MFVideoFormat_H264,
-    MFVideoFormat_RGB32, MFVideoInterlace_Progressive, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE,
-    MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
-    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
-    MF_SINK_WRITER_DISABLE_THROTTLING, MF_VERSION, MFSTARTUP_NOSOCKET,
+    MFVideoFormat_RGB32, MFVideoInterlace_Progressive, CODECAPI_AVEncCommonMaxBitRate,
+    CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQuality,
+    CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVGOPSize, MF_MT_AVG_BITRATE,
+    MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
+    MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
+    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SINK_WRITER_DISABLE_THROTTLING,
+    MF_SINK_WRITER_ENCODER_CONFIG, MF_VERSION, MFSTARTUP_NOSOCKET,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
 use super::capture::{default_cache_dir, normalize_path_string, timestamp_stem};
 
-#[derive(Debug, Clone, Copy, Deserialize, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum OutputMode {
     #[default]
+    Auto,
     Both,
     Mp4,
     Filmstrip,
     Frames,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum QualityPreset {
+    /// High bitrate & resolution (1440px, 60fps, VBR quality 85) for fine UI polish
+    High,
+    /// Balanced bitrate & resolution (1024px, 30fps, VBR quality 70) for daily development
+    #[default]
+    Medium,
+    /// Compact bitrate & resolution (720px, 15fps, VBR quality 54) for rapid prototyping
+    Low,
+}
+
+impl QualityPreset {
+    pub fn default_fps(self) -> u32 {
+        match self {
+            QualityPreset::High => 60,
+            QualityPreset::Medium => 30,
+            QualityPreset::Low => 15,
+        }
+    }
+
+    pub fn default_max_edge(self) -> u32 {
+        match self {
+            QualityPreset::High => 1440,
+            QualityPreset::Medium => 1024,
+            QualityPreset::Low => 720,
+        }
+    }
+
+    pub fn vbr_quality(self) -> u32 {
+        match self {
+            QualityPreset::High => 85,
+            QualityPreset::Medium => 70,
+            QualityPreset::Low => 54,
+        }
+    }
+
+    pub fn gop_frames(self, fps: u32) -> u32 {
+        match self {
+            QualityPreset::High => fps.max(15),
+            QualityPreset::Medium => ((fps * 3) / 2).max(15),
+            QualityPreset::Low => (fps * 2).max(15),
+        }
+    }
+
+    pub fn bitrates(self, width: u32, height: u32, fps: u32) -> (u32, u32) {
+        let pps = (width as u64) * (height as u64) * (fps as u64);
+        let (mean, max_cap) = match self {
+            QualityPreset::High => ((pps / 7).clamp(2_200_000, 10_000_000), 16_000_000u64),
+            QualityPreset::Medium => ((pps / 12).clamp(800_000, 4_500_000), 8_000_000u64),
+            QualityPreset::Low => ((pps / 20).clamp(320_000, 1_800_000), 3_200_000u64),
+        };
+        let peak = (mean * 2).min(max_cap);
+        (mean as u32, peak as u32)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -63,11 +125,15 @@ pub struct MotionMetrics {
 pub struct RecordResult {
     pub status: &'static str,
     pub backend: &'static str,
+    pub quality: QualityPreset,
+    pub output_mode: OutputMode,
     pub width: u32,
     pub height: u32,
     pub original_size: [u32; 2],
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mp4_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mp4_size_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub filmstrip_path: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -391,7 +457,19 @@ pub fn resolve_output_stem(save_dir: Option<&str>, prefix: &str) -> Result<PathB
 
 /// Encode recorded BGRA samples into an H.264 MP4 using Windows Media Foundation IMFSinkWriter.
 /// Zero external binaries required.
+#[cfg(test)]
 pub fn encode_mp4(samples: &[RecordedSample], fps: u32, out_path: &Path) -> Result<String> {
+    encode_mp4_with_preset(samples, fps, QualityPreset::Medium, out_path)
+}
+
+/// Encode recorded BGRA samples into an H.264 MP4 tuned by `QualityPreset`,
+/// using Quality-based VBR (when supported) and coalescing static frames via variable sample durations.
+pub fn encode_mp4_with_preset(
+    samples: &[RecordedSample],
+    fps: u32,
+    preset: QualityPreset,
+    out_path: &Path,
+) -> Result<String> {
     if samples.is_empty() {
         bail!("Cannot encode MP4 from 0 samples");
     }
@@ -407,16 +485,22 @@ pub fn encode_mp4(samples: &[RecordedSample], fps: u32, out_path: &Path) -> Resu
     let fps_clamped = fps.clamp(1, 60);
     let frame_duration_100ns =
         unsafe { MFFrameRateToAverageTimePerFrame(fps_clamped, 1)? } as i64;
-    let bitrate: u32 = ((width as u64 * height as u64 * fps_clamped as u64) / 10)
-        .clamp(800_000, 8_000_000) as u32;
+    let (mean_bitrate, max_bitrate) = preset.bitrates(width, height, fps_clamped);
+    let gop_frames = preset.gop_frames(fps_clamped);
+    let vbr_quality = preset.vbr_quality();
+
+    let enc_attrs = unsafe { build_encoder_attrs(vbr_quality, mean_bitrate, max_bitrate, gop_frames) };
 
     let writer = unsafe {
         let mut attrs: Option<IMFAttributes> = None;
-        MFCreateAttributes(&mut attrs, 2)
+        MFCreateAttributes(&mut attrs, 3)
             .map_err(|e| anyhow!("MFCreateAttributes failed: {e}"))?;
         let attrs = attrs.ok_or_else(|| anyhow!("MFCreateAttributes returned null"))?;
         let _ = attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
         let _ = attrs.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1);
+        if let Some(ref ea) = enc_attrs {
+            let _ = attrs.SetUnknown(&MF_SINK_WRITER_ENCODER_CONFIG, ea);
+        }
 
         let url = HSTRING::from(out_path.as_os_str());
         MFCreateSinkWriterFromURL(PCWSTR(url.as_ptr()), None, &attrs)
@@ -428,12 +512,27 @@ pub fn encode_mp4(samples: &[RecordedSample], fps: u32, out_path: &Path) -> Resu
             .map_err(|e| anyhow!("MFCreateMediaType (out) failed: {e}"))?;
         out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
         out_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
-        out_type.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
+        out_type.SetUINT32(&MF_MT_AVG_BITRATE, mean_bitrate)?;
         out_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+        let _ = out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main.0 as u32);
         set_mf_pair(&out_type, &MF_MT_FRAME_SIZE, width, height)?;
         set_mf_pair(&out_type, &MF_MT_FRAME_RATE, fps_clamped, 1)?;
         set_mf_pair(&out_type, &MF_MT_PIXEL_ASPECT_RATIO, 1, 1)?;
-        writer.AddStream(&out_type)?
+        match writer.AddStream(&out_type) {
+            Ok(idx) => idx,
+            Err(_) => {
+                // Fallback without explicit H.264 Main profile if driver rejects it
+                let fallback_type = MFCreateMediaType()?;
+                fallback_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+                fallback_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
+                fallback_type.SetUINT32(&MF_MT_AVG_BITRATE, mean_bitrate)?;
+                fallback_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+                set_mf_pair(&fallback_type, &MF_MT_FRAME_SIZE, width, height)?;
+                set_mf_pair(&fallback_type, &MF_MT_FRAME_RATE, fps_clamped, 1)?;
+                set_mf_pair(&fallback_type, &MF_MT_PIXEL_ASPECT_RATIO, 1, 1)?;
+                writer.AddStream(&fallback_type)?
+            }
+        }
     };
 
     unsafe {
@@ -446,31 +545,58 @@ pub fn encode_mp4(samples: &[RecordedSample], fps: u32, out_path: &Path) -> Resu
         set_mf_pair(&in_type, &MF_MT_FRAME_SIZE, width, height)?;
         set_mf_pair(&in_type, &MF_MT_FRAME_RATE, fps_clamped, 1)?;
         set_mf_pair(&in_type, &MF_MT_PIXEL_ASPECT_RATIO, 1, 1)?;
-        writer.SetInputMediaType(stream_index, &in_type, None)?;
+        if let Some(ref ea) = enc_attrs {
+            if writer.SetInputMediaType(stream_index, &in_type, ea).is_err() {
+                writer.SetInputMediaType(stream_index, &in_type, None)?;
+            }
+        } else {
+            writer.SetInputMediaType(stream_index, &in_type, None)?;
+        }
+        apply_codec_api_best_effort(&writer, stream_index, vbr_quality, mean_bitrate, max_bitrate, gop_frames);
         writer.BeginWriting()?;
     }
 
+    // Coalesce consecutive identical frames (Arc::ptr_eq) up to 500ms per hold chunk.
+    // Static UI intervals consume near-zero bytes while dynamic transitions retain full quality.
     let base_ms = samples[0].timestamp_ms;
     let byte_len = (width as usize) * (height as usize) * 4;
+    let min_dur_100ns = frame_duration_100ns.max(10_000);
+    const MAX_STATIC_HOLD_100NS: i64 = 5_000_000;
     let mut prev_pts: i64 = -1;
+    let mut idx = 0usize;
 
-    for (idx, sample_entry) in samples.iter().enumerate() {
-        let rel_ms = sample_entry.timestamp_ms.saturating_sub(base_ms) as i64;
-        let mut pts = rel_ms * 10_000;
+    while idx < samples.len() {
+        let start_entry = &samples[idx];
+        let start_rel_ms = start_entry.timestamp_ms.saturating_sub(base_ms) as i64;
+        let mut pts = start_rel_ms * 10_000;
         if pts <= prev_pts {
-            pts = prev_pts + frame_duration_100ns.max(10_000);
+            pts = prev_pts + min_dur_100ns;
         }
-        prev_pts = pts;
 
-        let dur = if idx + 1 < samples.len() {
-            let next_rel = samples[idx + 1].timestamp_ms.saturating_sub(base_ms) as i64;
+        let mut next_idx = idx + 1;
+        while next_idx < samples.len()
+            && Arc::ptr_eq(&samples[next_idx].frame, &start_entry.frame)
+        {
+            let cand_pts = (samples[next_idx].timestamp_ms.saturating_sub(base_ms) as i64) * 10_000;
+            if cand_pts.saturating_sub(pts) >= MAX_STATIC_HOLD_100NS {
+                break;
+            }
+            next_idx += 1;
+        }
+
+        let dur = if next_idx < samples.len() {
+            let next_rel = samples[next_idx].timestamp_ms.saturating_sub(base_ms) as i64;
             let next_pts = next_rel * 10_000;
-            (next_pts - pts).max(frame_duration_100ns)
+            (next_pts - pts).max(min_dur_100ns)
         } else {
-            frame_duration_100ns
+            let end_rel = samples[samples.len() - 1].timestamp_ms.saturating_sub(base_ms) as i64;
+            let end_pts = end_rel * 10_000;
+            (end_pts - pts + frame_duration_100ns).max(min_dur_100ns)
         };
 
-        write_bgra_sample(&writer, stream_index, &sample_entry.frame.bgra, byte_len, pts, dur)?;
+        prev_pts = pts;
+        write_bgra_sample(&writer, stream_index, &start_entry.frame.bgra, byte_len, pts, dur)?;
+        idx = next_idx;
     }
 
     unsafe {
@@ -480,6 +606,57 @@ pub fn encode_mp4(samples: &[RecordedSample], fps: u32, out_path: &Path) -> Resu
     }
 
     Ok(normalize_path_string(out_path))
+}
+
+unsafe fn build_encoder_attrs(
+    vbr_quality: u32,
+    mean_bitrate: u32,
+    max_bitrate: u32,
+    gop_frames: u32,
+) -> Option<IMFAttributes> {
+    let mut attrs: Option<IMFAttributes> = None;
+    if MFCreateAttributes(&mut attrs, 5).is_err() {
+        return None;
+    }
+    let attrs = attrs?;
+    let _ = attrs.SetUINT32(
+        &CODECAPI_AVEncCommonRateControlMode,
+        eAVEncCommonRateControlMode_Quality.0 as u32,
+    );
+    let _ = attrs.SetUINT32(&CODECAPI_AVEncCommonQuality, vbr_quality.clamp(1, 100));
+    let _ = attrs.SetUINT32(&CODECAPI_AVEncCommonMeanBitRate, mean_bitrate);
+    let _ = attrs.SetUINT32(&CODECAPI_AVEncCommonMaxBitRate, max_bitrate);
+    let _ = attrs.SetUINT32(&CODECAPI_AVEncMPVGOPSize, gop_frames);
+    Some(attrs)
+}
+
+unsafe fn apply_codec_api_best_effort(
+    writer: &IMFSinkWriter,
+    stream_index: u32,
+    vbr_quality: u32,
+    mean_bitrate: u32,
+    max_bitrate: u32,
+    gop_frames: u32,
+) {
+    let mut raw_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+    if writer
+        .GetServiceForStream(stream_index, &GUID::zeroed(), &ICodecAPI::IID, &mut raw_ptr)
+        .is_err()
+        || raw_ptr.is_null()
+    {
+        return;
+    }
+    let codec_api = ICodecAPI::from_raw(raw_ptr);
+    let rc_mode = VARIANT::from(eAVEncCommonRateControlMode_Quality.0 as u32);
+    let _ = codec_api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &rc_mode);
+    let qual = VARIANT::from(vbr_quality.clamp(1, 100));
+    let _ = codec_api.SetValue(&CODECAPI_AVEncCommonQuality, &qual);
+    let mean = VARIANT::from(mean_bitrate);
+    let _ = codec_api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &mean);
+    let max_br = VARIANT::from(max_bitrate);
+    let _ = codec_api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &max_br);
+    let gop = VARIANT::from(gop_frames);
+    let _ = codec_api.SetValue(&CODECAPI_AVEncMPVGOPSize, &gop);
 }
 
 #[inline]
@@ -939,6 +1116,44 @@ mod tests {
         }
 
         let _ = std::fs::remove_file(&mp4);
+        let _ = std::fs::remove_dir(&temp_dir);
+    }
+
+    #[test]
+    fn test_quality_presets_and_coalesced_encoding() {
+        let mut samples = Vec::new();
+        let f_a = solid_frame(320, 180, 20, 40, 200);
+        let f_b = solid_frame(320, 180, 200, 180, 40);
+        // 30 samples: 14 static A, 2 transition frames, 14 static B
+        for i in 0..30 {
+            let frame = if i < 14 {
+                f_a.clone()
+            } else if i == 14 {
+                solid_frame(320, 180, 110, 110, 120)
+            } else {
+                f_b.clone()
+            };
+            samples.push(RecordedSample {
+                timestamp_ms: (i as u64) * 33,
+                frame,
+            });
+        }
+
+        let temp_dir = std::env::temp_dir().join("winpilot_test_presets");
+        let _ = std::fs::create_dir_all(&temp_dir);
+
+        for (name, preset) in [
+            ("low", QualityPreset::Low),
+            ("medium", QualityPreset::Medium),
+            ("high", QualityPreset::High),
+        ] {
+            let mp4 = temp_dir.join(format!("{name}.mp4"));
+            encode_mp4_with_preset(&samples, preset.default_fps(), preset, &mp4)
+                .expect("Preset MP4 encoding should succeed");
+            let size = std::fs::metadata(&mp4).unwrap().len();
+            assert!(size > 500, "{name}.mp4 unexpectedly small: {size}");
+            let _ = std::fs::remove_file(&mp4);
+        }
         let _ = std::fs::remove_dir(&temp_dir);
     }
 }

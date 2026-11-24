@@ -5,6 +5,8 @@ param(
     [switch]$Uninstall,
     [switch]$Force,
     [switch]$PrintConfig,
+    [switch]$CheckUpdate,
+    [switch]$Update,
     [ValidateSet("", "codex", "antigravity", "claude", "cursor", "windsurf", "cline")]
     [string]$Target = "",
     [string]$WorkspaceDir = ""
@@ -12,7 +14,8 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$PackageVersion = "0.4.0"
+$PackageVersion = "0.5.0"
+$GitHubReleasesApi = "https://api.github.com/repos/Purestblues/winpilot-mcp/releases/latest"
 $Timestamp = Get-Date -Format "yyyyMMddHHmmss"
 $GuiAgentRoot = Join-Path $HOME ".winpilot"
 $TargetBinDir = Join-Path $GuiAgentRoot "bin"
@@ -455,6 +458,51 @@ try {
         @{ Label = "Antigravity"; Path = (Join-Path $HOME ".gemini\config\skills\gui-verify\SKILL.md") },
         @{ Label = "Universal";   Path = (Join-Path $HOME ".agents\skills\gui-verify\SKILL.md") }
     )
+
+    if ($CheckUpdate -or $Update) {
+        $InstalledExe = if (Test-Path $ExeTarget) { $ExeTarget } else { Join-Path $PSScriptRoot "winpilot-mcp.exe" }
+        Write-Log "Checking GitHub Releases (stable) for Purestblues/winpilot-mcp..."
+        if (Test-Path $InstalledExe) {
+            $jsonOut = & $InstalledExe --check-update
+            if ($LASTEXITCODE -ne 0) {
+                throw "Update check failed via $InstalledExe --check-update"
+            }
+            $info = $jsonOut | ConvertFrom-Json
+        } else {
+            $headers = @{ "User-Agent" = "winpilot-mcp-installer/$PackageVersion"; "Accept" = "application/vnd.github+json" }
+            $rel = Invoke-RestMethod -Uri $GitHubReleasesApi -Headers $headers -TimeoutSec 10
+            $zipAsset = $rel.assets | Where-Object { $_.name -like "*-win-x64.zip" } | Select-Object -First 1
+            $latestClean = ($rel.tag_name -replace '^[vV]', '')
+            $info = [PSCustomObject]@{
+                current_version  = $PackageVersion
+                latest_version   = $latestClean
+                latest_tag       = $rel.tag_name
+                update_available = ([version]$latestClean -gt [version]$PackageVersion)
+                release_url      = $rel.html_url
+                download_url     = if ($zipAsset) { $zipAsset.browser_download_url } else { $null }
+            }
+        }
+
+        Write-Log ("Current: v{0} | Latest (stable): v{1} | Update available: {2}" -f $info.current_version, $info.latest_version, $info.update_available)
+        if ($info.release_url) { Write-Log "Release page: $($info.release_url)" }
+
+        if ($Update -and $info.update_available) {
+            if ($DryRun) {
+                Write-Log "[DRY-RUN] Would download $($info.download_url) and hot-swap $ExeTarget"
+                exit 0
+            }
+            if (!(Test-Path $InstalledExe)) {
+                throw "Installed binary not found; download $($info.download_url) and run install.ps1."
+            }
+            Write-Log "Downloading and applying update v$($info.latest_version)..."
+            $applyOut = & $InstalledExe --self-update
+            if ($LASTEXITCODE -ne 0) {
+                throw "Self-update failed"
+            }
+            Write-Log $applyOut
+        }
+        exit 0
+    }
 
     if ($Uninstall) {
         Write-Log "[1/3] Removing gui_controller MCP registrations..."

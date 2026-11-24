@@ -1,11 +1,13 @@
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::HWND;
 
-use crate::win32::capture::{capture_window, CaptureResult};
-use crate::win32::encoder::{OutputMode, RecordResult};
+use crate::capability::{resolve_output_routing, OutputRouting};
+use crate::probe_video::{ensure_probe_video_file, probe_video_uri, PROBE_CHALLENGE_PROMPT};
+use crate::win32::capture::{capture_window, normalize_path_string, CaptureResult};
+use crate::win32::encoder::{OutputMode, QualityPreset, RecordResult};
 use crate::win32::input::{
     check_failsafe_corner, click, click_screen_point, drag, hover, move_mouse, scroll,
     send_hotkey, type_text_with_mode, MouseButton, TypeMode,
@@ -18,14 +20,16 @@ use crate::win32::window::{find_window, focus_window, get_window_rect};
 pub struct BatchRecordConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
-    #[serde(default = "default_record_fps")]
-    pub fps: u32,
+    #[serde(default)]
+    pub quality: QualityPreset,
+    #[serde(default)]
+    pub fps: Option<u32>,
     #[serde(default = "default_pre_roll_ms")]
     pub pre_roll_ms: u64,
     #[serde(default = "default_post_roll_ms")]
     pub post_roll_ms: u64,
-    #[serde(default = "default_max_edge")]
-    pub max_edge: u32,
+    #[serde(default)]
+    pub max_edge: Option<u32>,
     #[serde(default)]
     pub crop_region: Option<[i32; 4]>,
     #[serde(default)]
@@ -38,15 +42,24 @@ pub struct BatchRecordConfig {
     pub save_prefix: Option<String>,
     #[serde(default)]
     pub backend: CaptureBackend,
+    #[serde(default)]
+    pub model_video_support: Option<bool>,
 }
 
 impl BatchRecordConfig {
-    fn to_record_options(&self) -> RecordOptions {
+    fn to_record_options(&self, resolved_mode: OutputMode) -> RecordOptions {
         RecordOptions {
-            fps: self.fps.clamp(5, 60),
-            max_edge: self.max_edge.clamp(256, 1920),
+            fps: self
+                .fps
+                .unwrap_or_else(|| self.quality.default_fps())
+                .clamp(5, 60),
+            max_edge: self
+                .max_edge
+                .unwrap_or_else(|| self.quality.default_max_edge())
+                .clamp(256, 1920),
+            quality: self.quality,
             crop_region: self.crop_region,
-            output_mode: self.output_mode,
+            output_mode: resolved_mode,
             filmstrip_frames: self.filmstrip_frames.clamp(2, 24),
             save_dir: self.save_dir.clone(),
             save_prefix: self.save_prefix.clone(),
@@ -65,6 +78,8 @@ pub struct ActArgs {
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
     #[serde(default)]
+    pub model_video_support: Option<bool>,
+    #[serde(default)]
     pub record: Option<BatchRecordConfig>,
     pub actions: Vec<Value>,
 }
@@ -77,20 +92,12 @@ fn default_timeout_ms() -> u64 {
     30_000
 }
 
-fn default_record_fps() -> u32 {
-    30
-}
-
 fn default_pre_roll_ms() -> u64 {
     50
 }
 
 fn default_post_roll_ms() -> u64 {
     600
-}
-
-fn default_max_edge() -> u32 {
-    1024
 }
 
 fn default_filmstrip_frames() -> usize {
@@ -166,10 +173,12 @@ pub enum Action {
         crop_region: Option<[i32; 4]>,
     },
     RecordStart {
-        #[serde(default = "default_record_fps")]
-        fps: u32,
-        #[serde(default = "default_max_edge")]
-        max_edge: u32,
+        #[serde(default)]
+        quality: QualityPreset,
+        #[serde(default)]
+        fps: Option<u32>,
+        #[serde(default)]
+        max_edge: Option<u32>,
         #[serde(default)]
         crop_region: Option<[i32; 4]>,
         #[serde(default)]
@@ -182,6 +191,8 @@ pub enum Action {
         save_prefix: Option<String>,
         #[serde(default)]
         backend: CaptureBackend,
+        #[serde(default)]
+        model_video_support: Option<bool>,
     },
     RecordStop {
         #[serde(default)]
@@ -365,10 +376,55 @@ where
     Ok((sx, sy, rx, ry, win_rect))
 }
 
+fn build_probe_required_json() -> Result<String> {
+    let (probe_path, size_bytes) = ensure_probe_video_file()?;
+    let path_str = normalize_path_string(&probe_path);
+    let uri = probe_video_uri(&probe_path);
+    let payload = json!({
+        "status": "probe_required",
+        "executed": 0,
+        "probe_video_path": path_str,
+        "probe_video_uri": uri,
+        "mime_type": "video/mp4",
+        "size_bytes": size_bytes,
+        "challenge": PROBE_CHALLENGE_PROMPT,
+        "note": "No GUI actions were executed yet. Model video modality is undeclared and unverified; read `probe_video_path` and call `gui_probe_video` first (or pass `model_video_support: true/false`)."
+    });
+    Ok(serde_json::to_string(&payload)?)
+}
+
 pub fn run(args: Value) -> Result<String> {
     let parsed: ActArgs = serde_json::from_value(args)?;
     let batch_record_opts = parsed.record.as_ref().filter(|r| r.enabled);
     let actions = validate_actions(parsed.actions, batch_record_opts.is_some())?;
+
+    // Preflight capability routing before focusing or sending any GUI input
+    let resolved_batch_mode = if let Some(cfg) = batch_record_opts {
+        let per_call = cfg.model_video_support.or(parsed.model_video_support);
+        match resolve_output_routing(cfg.output_mode, per_call) {
+            OutputRouting::Resolved { mode, .. } => Some(mode),
+            OutputRouting::ProbeRequired => return build_probe_required_json(),
+        }
+    } else {
+        None
+    };
+
+    for action in &actions {
+        if let Action::RecordStart {
+            output_mode,
+            model_video_support,
+            ..
+        } = action
+        {
+            let per_call = (*model_video_support).or(parsed.model_video_support);
+            if matches!(
+                resolve_output_routing(*output_mode, per_call),
+                OutputRouting::ProbeRequired
+            ) {
+                return build_probe_required_json();
+            }
+        }
+    }
 
     let info = find_window(&parsed.window_title)?;
     let hwnd = HWND(info.hwnd_raw as *mut _);
@@ -380,8 +436,8 @@ pub fn run(args: Value) -> Result<String> {
     let timeout = Duration::from_millis(parsed.timeout_ms.clamp(500, 120_000));
     let start = Instant::now();
 
-    let mut batch_session = if let Some(cfg) = batch_record_opts {
-        let sess = RecordingSession::start(hwnd, cfg.to_record_options())?;
+    let mut batch_session = if let (Some(cfg), Some(mode)) = (batch_record_opts, resolved_batch_mode) {
+        let sess = RecordingSession::start(hwnd, cfg.to_record_options(mode))?;
         if cfg.pre_roll_ms > 0 {
             let pre = Duration::from_millis(cfg.pre_roll_ms.min(2000));
             std::thread::sleep(pre);
@@ -513,6 +569,7 @@ pub fn run(args: Value) -> Result<String> {
                 captures.push(cap);
             }
             Action::RecordStart {
+                quality,
                 fps,
                 max_edge,
                 crop_region,
@@ -521,12 +578,21 @@ pub fn run(args: Value) -> Result<String> {
                 save_dir,
                 save_prefix,
                 backend,
+                model_video_support,
             } => {
+                let per_call = (*model_video_support).or(parsed.model_video_support);
+                let resolved_mode = match resolve_output_routing(*output_mode, per_call) {
+                    OutputRouting::Resolved { mode, .. } => mode,
+                    OutputRouting::ProbeRequired => OutputMode::Filmstrip,
+                };
                 let opts = RecordOptions {
-                    fps: (*fps).clamp(5, 60),
-                    max_edge: (*max_edge).clamp(256, 1920),
+                    fps: fps.unwrap_or_else(|| quality.default_fps()).clamp(5, 60),
+                    max_edge: max_edge
+                        .unwrap_or_else(|| quality.default_max_edge())
+                        .clamp(256, 1920),
+                    quality: *quality,
                     crop_region: *crop_region,
-                    output_mode: *output_mode,
+                    output_mode: resolved_mode,
                     filmstrip_frames: (*filmstrip_frames).clamp(2, 24),
                     save_dir: save_dir.clone(),
                     save_prefix: save_prefix.clone(),

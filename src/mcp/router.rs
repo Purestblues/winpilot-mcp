@@ -91,8 +91,50 @@ pub fn list_tools() -> Vec<ToolDefinition> {
             }),
         },
         ToolDefinition {
+            name: "gui_probe_video",
+            description: "Check or verify whether the active LLM/host supports video input before dynamic animation recording. Skips testing if modality is already declared (via tool arg, MCP initialize, env WINPILOT_VIDEO_CAPABILITY, or winpilot_config.json). Otherwise provides the bundled deterministic test MP4 (via local file path by default, or MCP EmbeddedResource) and verifies the model's temporal observation.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "supported": {
+                        "type": "boolean",
+                        "description": "Directly report whether the active model/host supports video input (skips challenge verification)"
+                    },
+                    "delivery": {
+                        "type": "string",
+                        "enum": ["file", "embedded", "both"],
+                        "default": "file",
+                        "description": "How to deliver the probe video when probing: file (path on disk, default), embedded (MCP EmbeddedResource video/mp4), or both"
+                    },
+                    "observed_colors": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Ordered color sequence observed in the probe video (for verification)"
+                    },
+                    "observed_digits": {
+                        "type": "string",
+                        "description": "Digit progression observed in the probe video (for verification)"
+                    },
+                    "observed_direction": {
+                        "type": "string",
+                        "description": "Movement direction observed in the probe video (for verification)"
+                    },
+                    "observation_summary": {
+                        "type": "string",
+                        "description": "Free-form description of temporal changes observed in the probe video"
+                    },
+                    "reset": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Clear cached session probe result before checking"
+                    }
+                },
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
             name: "gui_record",
-            description: "Record dynamic animations or transitions of a window at 5-60 fps (via Windows Graphics Capture with GDI memory-buffered fallback), outputting an H.264 MP4 video and/or an annotated timestamped filmstrip contact sheet plus pixel-motion timing metrics.",
+            description: "Record dynamic animations or transitions of a window (via Windows Graphics Capture with GDI memory-buffered fallback). Uses quality presets (high/medium/low), VFR static-frame coalescing, and VBR H.264 MP4 encoding. When output_mode='auto' (default), routes to H.264 MP4 if the model supports video, degrades to filmstrip sequential screenshots if unsupported, or requests gui_probe_video if undeclared.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -105,16 +147,21 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                         "description": "Recording duration in milliseconds (default: 1500, range: 150..15000)",
                         "default": 1500
                     },
+                    "quality": {
+                        "type": "string",
+                        "enum": ["high", "medium", "low"],
+                        "description": "Video preset tier: high (1440px, 60fps, high VBR for fine polish), medium (1024px, 30fps, balanced default), low (720px, 15fps, compact for rapid prototyping)",
+                        "default": "medium"
+                    },
                     "fps": {
                         "type": "integer",
-                        "description": "Target frames per second (default: 30, range: 5..60)",
-                        "default": 30
+                        "description": "Optional target frames per second override (range: 5..60; defaults to quality preset)"
                     },
                     "output_mode": {
                         "type": "string",
-                        "enum": ["both", "mp4", "filmstrip", "frames"],
-                        "description": "Output format: both (H.264 MP4 + timestamped filmstrip grid, default), mp4, filmstrip (single grid image for image-only hosts), or frames (individual JPEGs)",
-                        "default": "both"
+                        "enum": ["auto", "mp4", "filmstrip", "frames", "both"],
+                        "description": "Output format: auto (MP4 when video-capable, filmstrip fallback otherwise; default), mp4, filmstrip, frames, or both",
+                        "default": "auto"
                     },
                     "filmstrip_frames": {
                         "type": "integer",
@@ -123,8 +170,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                     },
                     "max_edge": {
                         "type": "integer",
-                        "description": "Maximum pixel dimension along longest edge (default: 1024, range: 256..1920)",
-                        "default": 1024
+                        "description": "Optional max longest edge pixel override (range: 256..1920; defaults to quality preset)"
                     },
                     "crop_region": {
                         "type": "array",
@@ -151,6 +197,10 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                         "type": "boolean",
                         "description": "Bring window to foreground before recording (default: false)",
                         "default": false
+                    },
+                    "model_video_support": {
+                        "type": "boolean",
+                        "description": "Optional explicit declaration of whether the active model supports video input (skips probe when set)"
                     }
                 },
                 "required": ["window_title"],
@@ -182,16 +232,21 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                         "description": "Overall batch timeout in milliseconds (default: 30000)",
                         "default": 30000
                     },
+                    "model_video_support": {
+                        "type": "boolean",
+                        "description": "Optional explicit declaration of whether the active model supports video input when record/record_start uses output_mode='auto'"
+                    },
                     "record": {
                         "type": "object",
                         "description": "Optional synchronized animation recording wrapping the entire action batch (captures baseline pre_roll before actions[0] and continues through post_roll after the last action).",
                         "additionalProperties": false,
                         "properties": {
                             "enabled": { "type": "boolean", "default": true },
-                            "fps": { "type": "integer", "default": 30 },
+                            "quality": { "type": "string", "enum": ["high", "medium", "low"], "default": "medium" },
+                            "fps": { "type": "integer" },
                             "pre_roll_ms": { "type": "integer", "default": 50 },
                             "post_roll_ms": { "type": "integer", "default": 600 },
-                            "max_edge": { "type": "integer", "default": 1024 },
+                            "max_edge": { "type": "integer" },
                             "crop_region": {
                                 "type": "array",
                                 "items": { "type": "integer" },
@@ -200,13 +255,14 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                             },
                             "output_mode": {
                                 "type": "string",
-                                "enum": ["both", "mp4", "filmstrip", "frames"],
-                                "default": "both"
+                                "enum": ["auto", "mp4", "filmstrip", "frames", "both"],
+                                "default": "auto"
                             },
                             "filmstrip_frames": { "type": "integer", "default": 9 },
                             "save_dir": { "type": "string" },
                             "save_prefix": { "type": "string" },
-                            "backend": { "type": "string", "enum": ["auto", "wgc", "gdi"], "default": "auto" }
+                            "backend": { "type": "string", "enum": ["auto", "wgc", "gdi"], "default": "auto" },
+                            "model_video_support": { "type": "boolean" }
                         }
                     },
                     "actions": {
@@ -317,20 +373,24 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                                     "maxItems": 4,
                                     "description": "Used by type=capture or type=record_start (optional): [x, y, width, height] in window-relative physical pixels"
                                 },
+                                "quality": {
+                                    "type": "string",
+                                    "enum": ["high", "medium", "low"],
+                                    "default": "medium",
+                                    "description": "Used by type=record_start: preset video quality tier"
+                                },
                                 "fps": {
                                     "type": "integer",
-                                    "default": 30,
-                                    "description": "Used by type=record_start: target fps (5..60)"
+                                    "description": "Used by type=record_start: optional target fps override (5..60)"
                                 },
                                 "max_edge": {
                                     "type": "integer",
-                                    "default": 1024,
-                                    "description": "Used by type=record_start: max longest edge in pixels"
+                                    "description": "Used by type=record_start: optional max longest edge override (256..1920)"
                                 },
                                 "output_mode": {
                                     "type": "string",
-                                    "enum": ["both", "mp4", "filmstrip", "frames"],
-                                    "default": "both",
+                                    "enum": ["auto", "mp4", "filmstrip", "frames", "both"],
+                                    "default": "auto",
                                     "description": "Used by type=record_start"
                                 },
                                 "filmstrip_frames": {
@@ -351,6 +411,10 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                                     "enum": ["auto", "wgc", "gdi"],
                                     "default": "auto",
                                     "description": "Used by type=record_start"
+                                },
+                                "model_video_support": {
+                                    "type": "boolean",
+                                    "description": "Used by type=record_start: optional explicit video support declaration"
                                 },
                                 "post_roll_ms": {
                                     "type": "integer",
@@ -385,6 +449,31 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                 "additionalProperties": false
             }),
         },
+        ToolDefinition {
+            name: "gui_check_update",
+            description: "Check the stable GitHub Releases channel (github.com/Purestblues/winpilot-mcp/releases) for a newer release, and optionally download the latest .zip archive, verify SHA-256, and hot-swap the executable.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "force_refresh": {
+                        "type": "boolean",
+                        "description": "Bypass the 24-hour local cache and query GitHub immediately (default: false)",
+                        "default": false
+                    },
+                    "auto_update": {
+                        "type": "boolean",
+                        "description": "Automatically download the latest release .zip, verify SHA256SUMS.txt, and hot-swap winpilot-mcp.exe if a newer version exists (default: false)",
+                        "default": false
+                    },
+                    "timeout_ms": {
+                        "type": "integer",
+                        "description": "HTTP timeout in milliseconds (default: 8000)",
+                        "default": 8000
+                    }
+                },
+                "additionalProperties": false
+            }),
+        },
     ]
 }
 
@@ -405,6 +494,8 @@ pub async fn handle_request(req: JsonRpcRequest) -> Option<JsonRpcResponse> {
 
     match req.method.as_str() {
         "initialize" => {
+            crate::capability::record_initialize_declaration(req.params.as_ref());
+            let cached_update = crate::updater::trigger_background_check_and_get_cached();
             let protocol_version = req
                 .params
                 .as_ref()
@@ -412,20 +503,32 @@ pub async fn handle_request(req: JsonRpcRequest) -> Option<JsonRpcResponse> {
                 .and_then(|v| v.as_str())
                 .unwrap_or("2024-11-05");
 
-            Some(JsonRpcResponse::ok(
-                id,
-                json!({
-                    "protocolVersion": protocol_version,
-                    "capabilities": {
-                        "tools": {}
-                    },
-                    "serverInfo": {
-                        "name": "winpilot-mcp",
-                        "version": env!("CARGO_PKG_VERSION")
-                    },
-                    "instructions": "Use winpilot-mcp (gui_controller) proactively whenever developing, modifying, or debugging Windows desktop/GUI applications (WPF, WinUI, Avalonia, WinForms, Qt, Tauri, Electron, etc.) to launch, inspect UI Automation trees, interact with controls, capture screenshots, record animations/transitions (via gui_record or gui_act with record/hover), and verify visual/functional correctness before reporting completion."
-                }),
-            ))
+            let mut instructions = String::from(
+                "Use winpilot-mcp (gui_controller) proactively whenever developing, modifying, or debugging Windows desktop/GUI applications (WPF, WinUI, Avalonia, WinForms, Qt, Tauri, Electron, etc.). Before verifying animations or transitions with gui_record / gui_act(record), check video modality via gui_probe_video (skipped automatically if modality is already declared) so recording routes to H.264 MP4 when video-capable or degrades cleanly to filmstrip screenshots otherwise. Choose quality='high'|'medium'|'low' based on whether you are fine-polishing UI, doing daily dev, or prototyping.",
+            );
+            if let Some(ref upd) = cached_update {
+                instructions.push_str(&format!(
+                    " [Update available: v{} -> v{} ({}). Call gui_check_update with auto_update=true to download and hot-swap.]",
+                    upd.current_version, upd.latest_version, upd.release_url
+                ));
+            }
+
+            let mut init_res = json!({
+                "protocolVersion": protocol_version,
+                "capabilities": {
+                    "tools": {}
+                },
+                "serverInfo": {
+                    "name": "winpilot-mcp",
+                    "version": env!("CARGO_PKG_VERSION")
+                },
+                "instructions": instructions
+            });
+            if let Some(upd) = cached_update {
+                init_res["_meta"] = json!({ "updateAvailable": upd });
+            }
+
+            Some(JsonRpcResponse::ok(id, init_res))
         }
         "ping" => Some(JsonRpcResponse::ok(id, json!({}))),
         "tools/list" => Some(JsonRpcResponse::ok(
@@ -474,18 +577,30 @@ pub async fn handle_request(req: JsonRpcRequest) -> Option<JsonRpcResponse> {
 
 async fn dispatch_tool(name: String, arguments: Option<Value>) -> ToolCallResult {
     let join = tokio::task::spawn_blocking(move || match name.as_str() {
-        "gui_list_windows" => tools::list_windows::run(arguments),
-        "gui_inspect_window" => tools::inspect::run(arguments.unwrap_or(Value::Null)),
-        "gui_capture" => tools::capture::run(arguments.unwrap_or(Value::Null)),
-        "gui_record" => tools::record::run(arguments.unwrap_or(Value::Null)),
-        "gui_act" => tools::act::run(arguments.unwrap_or(Value::Null)),
-        "gui_close_window" => tools::close::run(arguments.unwrap_or(Value::Null)),
+        "gui_list_windows" => tools::list_windows::run(arguments).map(ToolCallResult::text),
+        "gui_inspect_window" => {
+            tools::inspect::run(arguments.unwrap_or(Value::Null)).map(ToolCallResult::text)
+        }
+        "gui_capture" => {
+            tools::capture::run(arguments.unwrap_or(Value::Null)).map(ToolCallResult::text)
+        }
+        "gui_probe_video" => tools::probe_video::run_result(arguments.unwrap_or(Value::Null)),
+        "gui_record" => {
+            tools::record::run(arguments.unwrap_or(Value::Null)).map(ToolCallResult::text)
+        }
+        "gui_act" => tools::act::run(arguments.unwrap_or(Value::Null)).map(ToolCallResult::text),
+        "gui_close_window" => {
+            tools::close::run(arguments.unwrap_or(Value::Null)).map(ToolCallResult::text)
+        }
+        "gui_check_update" => {
+            tools::check_update::run(arguments.unwrap_or(Value::Null)).map(ToolCallResult::text)
+        }
         unknown => Err(anyhow::anyhow!("Unknown tool: {unknown}")),
     })
     .await;
 
     match join {
-        Ok(Ok(output)) => ToolCallResult::text(output),
+        Ok(Ok(result)) => result,
         Ok(Err(e)) => ToolCallResult::error(format!("{e}")),
         Err(e) => ToolCallResult::error(format!("Worker task panicked: {e}")),
     }
@@ -517,11 +632,20 @@ mod tests {
         };
         let list_resp = handle_request(list_req).await.expect("should respond");
         let tools = list_resp.result.unwrap()["tools"].as_array().unwrap().clone();
-        assert_eq!(tools.len(), 6);
+        assert_eq!(tools.len(), 8);
+
+        let update_tool = tools.iter().find(|t| t["name"] == "gui_check_update").unwrap();
+        assert!(update_tool["inputSchema"]["properties"]["auto_update"].is_object());
+
+        let probe_tool = tools.iter().find(|t| t["name"] == "gui_probe_video").unwrap();
+        assert!(probe_tool["inputSchema"]["properties"]["delivery"].is_object());
+        assert!(probe_tool["inputSchema"]["properties"]["observed_colors"].is_object());
 
         let rec_tool = tools.iter().find(|t| t["name"] == "gui_record").unwrap();
         assert!(rec_tool["inputSchema"]["properties"]["duration_ms"].is_object());
+        assert!(rec_tool["inputSchema"]["properties"]["quality"].is_object());
         assert!(rec_tool["inputSchema"]["properties"]["output_mode"].is_object());
+        assert!(rec_tool["inputSchema"]["properties"]["model_video_support"].is_object());
 
         let act_tool = tools.iter().find(|t| t["name"] == "gui_act").unwrap();
         assert!(act_tool["inputSchema"]["properties"]["record"].is_object());
@@ -567,5 +691,130 @@ mod tests {
         };
         let resp = handle_request(bad_tool).await.unwrap();
         assert_eq!(resp.result.unwrap()["isError"], true);
+    }
+
+    #[tokio::test]
+    async fn test_probe_video_flow_and_declared_skip() {
+        let _guard = crate::capability::test_lock();
+        crate::capability::reset_all_session_capability_for_test();
+
+        // 1. Undeclared session: gui_probe_video returns probe_required + file path (and resource when delivery=both)
+        let probe_req = JsonRpcRequest {
+            jsonrpc: Some("2.0".into()),
+            id: Some(json!(10)),
+            method: "tools/call".into(),
+            params: Some(json!({
+                "name": "gui_probe_video",
+                "arguments": { "delivery": "both" }
+            })),
+        };
+        let probe_resp = handle_request(probe_req).await.unwrap();
+        let content = probe_resp.result.unwrap()["content"].as_array().unwrap().clone();
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[0]["type"], "text");
+        assert_eq!(content[1]["type"], "resource");
+        assert_eq!(content[1]["resource"]["mimeType"], "video/mp4");
+        let text_json: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(text_json["status"], "probe_required");
+        assert!(std::path::Path::new(text_json["video_path"].as_str().unwrap()).is_file());
+
+        // 2. Submitting temporal observation caches video support = true
+        let verify_req = JsonRpcRequest {
+            jsonrpc: Some("2.0".into()),
+            id: Some(json!(11)),
+            method: "tools/call".into(),
+            params: Some(json!({
+                "name": "gui_probe_video",
+                "arguments": {
+                    "observed_colors": ["red", "green", "blue"],
+                    "observed_digits": "123",
+                    "observed_direction": "left_to_right"
+                }
+            })),
+        };
+        let verify_resp = handle_request(verify_req).await.unwrap();
+        let v_json: Value = serde_json::from_str(
+            verify_resp.result.unwrap()["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(v_json["video_supported"], true);
+        assert_eq!(v_json["routing_mode"], "mp4");
+
+        // 3. Declared via initialize skips probing even after resetting probe cache
+        crate::capability::reset_all_session_capability_for_test();
+        let init_decl = JsonRpcRequest {
+            jsonrpc: Some("2.0".into()),
+            id: Some(json!(12)),
+            method: "initialize".into(),
+            params: Some(json!({
+                "protocolVersion": "2024-11-05",
+                "capabilities": { "experimental": { "video": false } }
+            })),
+        };
+        let _ = handle_request(init_decl).await.unwrap();
+
+        let skip_req = JsonRpcRequest {
+            jsonrpc: Some("2.0".into()),
+            id: Some(json!(13)),
+            method: "tools/call".into(),
+            params: Some(json!({ "name": "gui_probe_video", "arguments": {} })),
+        };
+        let skip_resp = handle_request(skip_req).await.unwrap();
+        let s_json: Value = serde_json::from_str(
+            skip_resp.result.unwrap()["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(s_json["status"], "already_declared");
+        assert_eq!(s_json["video_supported"], false);
+        assert_eq!(s_json["routing_mode"], "filmstrip");
+
+        // 4. Undeclared gui_record & gui_act(record) return probe_required without side effects
+        crate::capability::reset_all_session_capability_for_test();
+        let rec_req = JsonRpcRequest {
+            jsonrpc: Some("2.0".into()),
+            id: Some(json!(14)),
+            method: "tools/call".into(),
+            params: Some(json!({
+                "name": "gui_record",
+                "arguments": { "window_title": "__nonexistent_window__", "quality": "low" }
+            })),
+        };
+        let rec_resp = handle_request(rec_req).await.unwrap();
+        let r_json: Value = serde_json::from_str(
+            rec_resp.result.unwrap()["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(r_json["status"], "probe_required");
+
+        let act_req = JsonRpcRequest {
+            jsonrpc: Some("2.0".into()),
+            id: Some(json!(15)),
+            method: "tools/call".into(),
+            params: Some(json!({
+                "name": "gui_act",
+                "arguments": {
+                    "window_title": "__nonexistent_window__",
+                    "record": { "enabled": true, "quality": "high" },
+                    "actions": [{ "type": "wait", "ms": 10 }]
+                }
+            })),
+        };
+        let act_resp = handle_request(act_req).await.unwrap();
+        let a_json: Value = serde_json::from_str(
+            act_resp.result.unwrap()["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(a_json["status"], "probe_required");
+        assert_eq!(a_json["executed"], 0);
+
+        crate::capability::reset_all_session_capability_for_test();
     }
 }

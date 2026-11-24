@@ -1,7 +1,10 @@
 #![recursion_limit = "256"]
 
+mod capability;
 mod mcp;
+mod probe_video;
 mod tools;
+mod updater;
 mod win32;
 
 use serde_json::Value;
@@ -26,7 +29,9 @@ fn print_help() {
            -h, --help        Print this help message and exit\n\
            -V, --version     Print version information and exit\n\
            --list-windows    List visible desktop windows as JSON and exit\n\
-           --selftest        Run native Win32 enumeration, UIA, and capture self-test",
+           --selftest        Run native Win32 enumeration, UIA, and capture self-test\n\
+           --check-update    Check GitHub Releases (stable) for a newer version\n\
+           --self-update     Download latest release zip and hot-swap executable",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -96,6 +101,60 @@ fn handle_cli_args() -> Option<i32> {
                 Some(1)
             }
         },
+        [flag] if flag == "--check-update" => match crate::updater::check_for_updates(true, 8000) {
+            Ok(res) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".to_string())
+                );
+                Some(0)
+            }
+            Err(e) => {
+                eprintln!("Update check failed: {e}");
+                Some(1)
+            }
+        },
+        [flag] if flag == "--self-update" => match crate::updater::check_for_updates(true, 10_000) {
+            Ok(info) if info.update_available => {
+                match crate::updater::download_and_apply_update(&info, 45_000) {
+                    Ok(applied) => {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&applied)
+                                .unwrap_or_else(|_| "{}".to_string())
+                        );
+                        Some(0)
+                    }
+                    Err(e) => {
+                        eprintln!("Self-update failed: {e}");
+                        Some(1)
+                    }
+                }
+            }
+            Ok(info) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&info).unwrap_or_else(|_| "{}".to_string())
+                );
+                Some(0)
+            }
+            Err(e) => {
+                eprintln!("Update check failed: {e}");
+                Some(1)
+            }
+        },
+        [flag, out_path] if flag == "--generate-probe-asset" => {
+            match crate::probe_video::generate_probe_asset(std::path::Path::new(out_path)) {
+                Ok(p) => {
+                    println!("Generated probe asset: {p}");
+                    Some(0)
+                }
+                Err(e) => {
+                    eprintln!("Failed to generate probe asset: {e}");
+                    Some(1)
+                }
+            }
+        }
         _ => {
             eprintln!("Unknown arguments: {}", args.join(" "));
             eprintln!("Run 'winpilot-mcp --help' for usage.");

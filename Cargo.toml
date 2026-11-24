@@ -1,6 +1,6 @@
 [package]
 name = "winpilot-mcp"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 license = "MIT"
 description = "WinPilot MCP — Lightweight, zero-dependency Windows GUI control & visual debug MCP server for AI Agents"
@@ -47,6 +47,7 @@ features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Media_MediaFoundation",
+    "Win32_Networking_WinHttp",
     "Foundation",
     "Graphics",
     "Graphics_Capture",

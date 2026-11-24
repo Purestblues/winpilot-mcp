@@ -7,14 +7,17 @@
 - **单文件零依赖**：静态链接 MSVC CRT，仅依赖 Windows 系统内置 DLL，无需 Python / Node.js / .NET / WebDriver。
 - **Token 高效**：
   - `gui_capture` 将截图缩放到长边 `<= 1024px` 并存盘返回路径，不传 Base64 进上下文。
-  - `gui_record` 支持 5–60fps 窗口动效录制（WGC + GDI 内存缓冲兜底），原生输出 H.264 MP4 与带毫秒时间戳标题条的 Filmstrip 拼图及像素运动指标。
+  - `gui_probe_video` 内嵌确定性 H.264 测试视频（支持本地路径与 MCP `EmbeddedResource` 两种投递策略），优先识别已声明模态（参数 / `initialize` / `WINPILOT_VIDEO_CAPABILITY` / `winpilot_config.json`），未声明时发送测试视频实测模型视频输入能力。
+  - `gui_record` 支持 5–60fps 窗口动效录制（WGC + GDI 内存缓冲兜底），提供 `high` / `medium` / `low` 三档视频等级，采用静态帧时长合并与质量优先 VBR 编码输出通用 H.264 MP4；默认 `output_mode: "auto"` 在支持视频时输出 MP4，不支持时自动退化到带毫秒时间戳的 Filmstrip 连续截图方案。
   - `gui_inspect_window` 透传未知/深层容器并优先保留交互控件（`Input`、`Button`、`ComboBox`、`Toggle`、`MenuItem` 等），按节点边界截断并支持 `budget`、`path`、`include_unnamed` 与 `visible_only`；对视口外/退化矩形自动标记 `onscreen=false`。
   - `gui_act` 支持预校验整批动作链（`click` / `hover` / `type` / `hotkey` / `drag` / `scroll` / `wait` / `capture` / `record_start` / `record_stop`）与顶层 `record` 同步录制，`type` 支持 `type_mode`（`auto` / `value` / `keys` / `paste`）绕过中文输入法干扰，`click` 默认拦截窗口外坐标并返回 `hit_tests` 诊断。
-- **命令行自检**：
+- **命令行自检与更新**：
   - `winpilot-mcp.exe --version`
   - `winpilot-mcp.exe --help`
   - `winpilot-mcp.exe --list-windows`
   - `winpilot-mcp.exe --selftest`
+  - `winpilot-mcp.exe --check-update`
+  - `winpilot-mcp.exe --self-update`
 
 ## 坐标与 DPI 语义
 

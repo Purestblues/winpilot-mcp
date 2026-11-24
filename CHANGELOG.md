@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.5.0 (2026-11-24)
+
+- **Embedded Video Modality Probing (`gui_probe_video`)**:
+  - Embedded a deterministic 1.5s H.264 MP4 probe asset (`assets/video_probe.mp4`) directly into the single-binary executable (`include_bytes!`).
+  - Added `gui_probe_video` tool and capability resolution chain: honors declared modality (`model_video_support` arg, MCP `initialize` capabilities, `WINPILOT_VIDEO_CAPABILITY` / `WINPILOT_VIDEO_SUPPORT` env vars, or `winpilot_config.json`) without testing; otherwise delivers the probe video via local file path (`delivery: "file"`, default) or optional MCP `EmbeddedResource` (`delivery: "embedded"` / `"both"`) and validates temporal observation.
+- **Quality Presets, Low-Overhead Capture & VFR/VBR H.264 Encoding**:
+  - Added `quality` presets (`high`: `1440px`/`60fps`, `medium`: `1024px`/`30fps`, `low`: `720px`/`15fps`) to `gui_record` and `gui_act`.
+  - Optimized WGC and GDI capture loops to skip scratch reallocations and CPU bilinear resampling on byte-identical frames.
+  - Added Quality-based VBR (`ICodecAPI` + `MF_SINK_WRITER_ENCODER_CONFIG`), H.264 Main Profile, and static-frame sample duration coalescing in Media Foundation MP4 encoding to keep file size compact while preserving dynamic UI details.
+- **Capability-Aware Auto Routing & Graceful Degradation (`output_mode: "auto"`)**:
+  - `gui_record` and `gui_act` now default to `output_mode: "auto"`: automatically records H.264 MP4 when video capability is verified/declared, degrades to `filmstrip` sequential screenshots when unsupported, or returns `probe_required` before mutating UI state if undeclared.
+- **GitHub Releases Update Channel & Hot-Swap Self-Update (`gui_check_update`)**:
+  - Added zero-dependency Windows native **WinHTTP** update checker targeting `Purestblues/winpilot-mcp` stable releases (GitHub API with `/releases/latest` redirect fallback on rate limits).
+  - Performs non-blocking 24h-cached background checks on MCP `initialize`, exposes `gui_check_update` and `--check-update` / `--self-update`, and supports automatic `.zip` download, `SHA256SUMS.txt` verification, and `.old.<timestamp>` hot-swap replacement (also supported in `install.ps1 -CheckUpdate` / `-Update`).
+
 ## v0.4.0 (2026-11-20)
 
 - **Dynamic Animation & Transition Verification (`gui_record` & `gui_act` Sync Recording)**:

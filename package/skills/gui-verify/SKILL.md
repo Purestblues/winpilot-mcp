@@ -30,9 +30,11 @@ description: 当创建、修改或修复任何 Windows 桌面/GUI 应用代码�
 4. **执行测试场景（批处理 & 动态动效验证）**：
    - 使用 `gui_act` 一次传入动作链（`click` -> `hover` -> `type` -> `hotkey` -> `wait` -> `capture`）。
    - **验证动态动效（推荐）**：
-     - **交互触发的动效**（按钮点击波纹、弹窗淡入、抽屉滑出、Tooltip 悬停展开）：直接在 `gui_act` 中传入顶层 `record: { "fps": 30, "pre_roll_ms": 50, "post_roll_ms": 600, "output_mode": "both" }`，或在动作序列中穿插 `record_start` / `record_stop`，即可在触发动作前抓取基准帧并零延迟录制整段过渡动画（支持使用 `hover` 触发悬停态动效）。
-     - **持续性动效**（Loading 动画、骨架屏、自动轮播、滚动惯性）：调用 `gui_record` 录制指定时长（默认 `1500ms`、`30fps`）。
-     - `gui_record` 与 `gui_act` 录制默认同时输出 **H.264 MP4 视频**（`mp4_path`）与**带毫秒时间戳的序列拼图**（`filmstrip_path`，如 `+0ms`、`+120ms`），并附带 `motion` 像素变化指标（`first_change_ms`、`last_change_ms`、`peak_motion_ms`、`static_ratio`）；若当前宿主仅支持图片，请直接读取 `filmstrip_path` 或传 `output_mode: "filmstrip"`。
+     - **先确认视频模态能力**：在需要核验动效、交互反馈或画面动态变化时，先调用 `gui_probe_video`（若已通过参数、`initialize`、环境变量 `WINPILOT_VIDEO_CAPABILITY` 或 `winpilot_config.json` 声明模态能力则自动跳过实测）。未声明时它会释放包体内嵌的确定性测试视频（`~/.gui_cache/video_probe.mp4`，或按需传 `delivery: "both"` 附带 MCP `EmbeddedResource`），读取视频并回传观察到的颜色/数字/方向即可完成校验；若当前模型/宿主不支持视频输入，传入 `supported: false` 即可。
+     - **交互触发的动效**（按钮点击波纹、弹窗淡入、抽屉滑出、Tooltip 悬停展开）：直接在 `gui_act` 中传入顶层 `record: { "quality": "medium", "pre_roll_ms": 50, "post_roll_ms": 600, "output_mode": "auto" }`，或在动作序列中穿插 `record_start` / `record_stop`，即可在触发动作前抓取基准帧并零延迟录制整段过渡动画（支持使用 `hover` 触发悬停态动效）。
+     - **持续性动效**（Loading 动画、骨架屏、自动轮播、滚动惯性）：调用 `gui_record` 录制指定时长（默认 `1500ms`）。
+     - **预设视频等级 (`quality`)**：`high`（`1440px` / `60fps` 高质量 VBR，适合细致打磨微动效与文字细节）、`medium`（`1024px` / `30fps`，日常开发默认档）、`low`（`720px` / `15fps` 紧凑体积，适合快速原型流转）。
+     - **自动路由与退化（`output_mode: "auto"`）**：确认当前模型支持视频输入后默认输出高效压缩的 **H.264 MP4**（采用静态帧时长合并 + VBR 保留动态细节）；不支持视频时自动退化到带毫秒时间戳的 **Filmstrip 序列拼图**（`filmstrip_path`）。
    - **全有或全无预校验**：`gui_act` 会在执行任何动作前先校验整批 `actions`；任一项非法时整批都不会执行，并精确报错到 `actions[i]` 索引。
    - `type` 默认采用 `type_mode: "auto"`：优先通过 UIA `ValuePattern`（空输入框）或在中文等 CJK 输入法布局下自动通过剪贴板安全注入（自动保存并恢复原剪贴板），也可显式指定 `"value"` / `"keys"` / `"paste"`。
 
