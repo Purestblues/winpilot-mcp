@@ -599,6 +599,16 @@ fn parse_key(name: &str) -> Result<(VIRTUAL_KEY, bool)> {
     Ok(res)
 }
 
+pub fn validate_hotkey(keys: &[String]) -> Result<()> {
+    if keys.is_empty() {
+        bail!("hotkey keys array must not be empty");
+    }
+    for key in keys {
+        parse_key(key)?;
+    }
+    Ok(())
+}
+
 pub fn send_hotkey(keys: &[String]) -> Result<()> {
     if keys.is_empty() {
         bail!("hotkey keys array must not be empty");

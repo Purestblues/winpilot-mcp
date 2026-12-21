@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.7.0 (2026-12-21)
+
+- Batch UIA property reads with CacheRequest/BuildCache, reuse the session and window root, and stop exact-path traversal early. Re-query targets after UI changes, reject ambiguous path suffixes, and verify live geometry and window ancestry before acting.
+- Replace fixed focus sleeps with foreground checks and a bounded wait; refuse keyboard input after focus is lost.
+- Support native MCP screenshot images via file/inline/both delivery and max_edge in gui_capture, batch captures, and final observations; inline needs no file read or disk write.
+- Extend real WPF regression coverage for image bytes/order, dynamic control replacement, duplicate IDs, minimized-window restore, and focus-loss protection.
+
+## v0.6.0 (2026-12-21)
+
+- Add exact semantic targets, verified fill/set_checked, conditional wait_for/assert, final observation and structured partial-failure results to gui_act.
+- Prefer batched interaction and conditional verification in MCP instructions and the gui-verify skill.
+- Ship an agent-first release archive with a manifest, full payload checksums, JSON installation reports, scoped host registration, idempotent repair and downgrade protection.
+- Preserve existing configurations and backups; use Qoder's supported connector management interface rather than internal storage edits.
+- Add isolated installer regression coverage and offline smoke tests; WINPILOT_DISABLE_UPDATE_CHECK=1 disables background update checks.
+
 ## v0.5.0 (2026-11-24)
 
 - **Embedded Video Modality Probing (`gui_probe_video`)**:

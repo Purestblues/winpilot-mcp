@@ -3,10 +3,9 @@ use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
 use image::imageops::FilterType;
 use image::{ColorType, ImageEncoder, RgbImage};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::ffi::c_void;
-use std::fs::{self, File};
-use std::io::BufWriter;
+use std::fs;
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::{
@@ -24,13 +23,45 @@ const MAX_LONG_EDGE: u32 = 1024;
 const JPEG_QUALITY: u8 = 80;
 const PW_RENDERFULLCONTENT: u32 = 2;
 
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureDelivery {
+    #[default]
+    File,
+    Inline,
+    Both,
+}
+
+pub fn default_max_edge() -> u32 {
+    MAX_LONG_EDGE
+}
+
+pub fn validate_capture_options(
+    delivery: CaptureDelivery,
+    max_edge: u32,
+    save_path: Option<&str>,
+) -> Result<()> {
+    if !(256..=MAX_LONG_EDGE).contains(&max_edge) {
+        bail!("Screenshot max_edge must be 256..1024");
+    }
+    if delivery == CaptureDelivery::Inline && save_path.is_some() {
+        bail!("save_path/save_as requires delivery=file or both");
+    }
+    Ok(())
+}
+
 #[derive(Debug, Serialize)]
 pub struct CaptureResult {
     pub status: &'static str,
-    pub image_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_path: Option<String>,
     pub width: u32,
     pub height: u32,
     pub original_size: [u32; 2],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_content_index: Option<usize>,
+    #[serde(skip)]
+    pub inline_image: Option<(&'static str, Vec<u8>)>,
 }
 
 struct ScreenDcGuard(HWND, HDC);
@@ -120,7 +151,10 @@ pub fn capture_window(
     window_title: &str,
     save_path: Option<&str>,
     crop_region: Option<[i32; 4]>,
+    delivery: CaptureDelivery,
+    max_edge: u32,
 ) -> Result<CaptureResult> {
+    validate_capture_options(delivery, max_edge, save_path)?;
     let info = find_window(window_title)?;
     let hwnd = HWND(info.hwnd_raw as *mut _);
 
@@ -144,9 +178,7 @@ pub fn capture_window(
         let x0 = cx.max(0) as u32;
         let y0 = cy.max(0) as u32;
         if x0 >= orig_w || y0 >= orig_h {
-            bail!(
-                "crop_region origin ({x0}, {y0}) is outside window bounds ({orig_w}x{orig_h})"
-            );
+            bail!("crop_region origin ({x0}, {y0}) is outside window bounds ({orig_w}x{orig_h})");
         }
         let x1 = (x0.saturating_add(cw as u32)).min(orig_w);
         let y1 = (y0.saturating_add(ch as u32)).min(orig_h);
@@ -163,8 +195,8 @@ pub fn capture_window(
     let cur_w = cropped.width();
     let cur_h = cropped.height();
     let long_edge = cur_w.max(cur_h);
-    let final_img = if long_edge > MAX_LONG_EDGE {
-        let scale = MAX_LONG_EDGE as f64 / long_edge as f64;
+    let final_img = if long_edge > max_edge {
+        let scale = max_edge as f64 / long_edge as f64;
         let new_w = ((cur_w as f64) * scale).round().max(1.0) as u32;
         let new_h = ((cur_h as f64) * scale).round().max(1.0) as u32;
         image::imageops::resize(&cropped, new_w, new_h, FilterType::Triangle)
@@ -174,31 +206,45 @@ pub fn capture_window(
 
     let out_w = final_img.width();
     let out_h = final_img.height();
-    let out_path = resolve_save_path(save_path)?;
-
-    let file = File::create(&out_path)
-        .with_context(|| format!("Failed to create output image {}", out_path.display()))?;
-    let writer = BufWriter::new(file);
-
-    let is_png = out_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("png"));
-
-    if is_png {
-        let encoder = PngEncoder::new(writer);
-        encoder.write_image(final_img.as_raw(), out_w, out_h, ColorType::Rgb8.into())?;
+    let out_path = if delivery == CaptureDelivery::Inline {
+        None
     } else {
-        let mut encoder = JpegEncoder::new_with_quality(writer, JPEG_QUALITY);
-        encoder.encode(final_img.as_raw(), out_w, out_h, ColorType::Rgb8.into())?;
+        Some(resolve_save_path(save_path)?)
+    };
+    let is_png = out_path
+        .as_ref()
+        .and_then(|path| path.extension())
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("png"));
+    let mut encoded = Vec::new();
+    if is_png {
+        PngEncoder::new(&mut encoded).write_image(
+            final_img.as_raw(),
+            out_w,
+            out_h,
+            ColorType::Rgb8.into(),
+        )?;
+    } else {
+        JpegEncoder::new_with_quality(&mut encoded, JPEG_QUALITY).encode(
+            final_img.as_raw(),
+            out_w,
+            out_h,
+            ColorType::Rgb8.into(),
+        )?;
     }
-
+    if let Some(path) = &out_path {
+        fs::write(path, &encoded)
+            .with_context(|| format!("Failed to write image {}", path.display()))?;
+    }
+    let mime_type = if is_png { "image/png" } else { "image/jpeg" };
     Ok(CaptureResult {
         status: "ok",
-        image_path: normalize_path_string(&out_path),
+        image_path: out_path.as_deref().map(normalize_path_string),
         width: out_w,
         height: out_h,
         original_size: [orig_w, orig_h],
+        image_content_index: None,
+        inline_image: (delivery != CaptureDelivery::File).then_some((mime_type, encoded)),
     })
 }
 
@@ -251,7 +297,8 @@ pub fn capture_hwnd_bgra(
         let _select_guard = SelectGuard(hdc_mem, old_obj);
 
         // Try PrintWindow with PW_RENDERFULLCONTENT first (captures occluded or DWM/DirectComposition windows)
-        let printed = PrintWindow(hwnd, hdc_mem, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool();
+        let printed =
+            PrintWindow(hwnd, hdc_mem, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool();
         if !printed {
             BitBlt(hdc_mem, 0, 0, width, height, hdc_screen, left, top, SRCCOPY)
                 .map_err(|e| anyhow!("PrintWindow and BitBlt fallback both failed: {e}"))?;

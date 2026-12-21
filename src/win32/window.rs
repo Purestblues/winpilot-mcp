@@ -1,7 +1,9 @@
 use anyhow::{anyhow, bail, Result};
 use serde::Serialize;
-use std::time::Duration;
-use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, RECT, SetLastError, WIN32_ERROR, WPARAM};
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{
+    CloseHandle, SetLastError, BOOL, HWND, LPARAM, RECT, WIN32_ERROR, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentThreadId, OpenProcess, TerminateProcess, PROCESS_TERMINATE,
@@ -11,8 +13,8 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowLongW,
-    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, GWL_EXSTYLE,
-    IsIconic, IsWindow, IsWindowVisible, PostMessageW, SetForegroundWindow, ShowWindow,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    IsWindow, IsWindowVisible, PostMessageW, SetForegroundWindow, ShowWindow, GWL_EXSTYLE,
     SW_RESTORE, WM_CLOSE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
@@ -302,22 +304,27 @@ pub fn find_window(window_title: &str) -> Result<WindowInfo> {
     select_window_from_list(&all, query)
 }
 
+pub fn is_window_focused(hwnd: HWND) -> bool {
+    unsafe {
+        IsWindow(hwnd).as_bool() && !IsIconic(hwnd).as_bool() && GetForegroundWindow() == hwnd
+    }
+}
+
 pub fn focus_window(hwnd: HWND) -> Result<()> {
+    if is_window_focused(hwnd) {
+        return Ok(());
+    }
     unsafe {
         if !IsWindow(hwnd).as_bool() {
             bail!("Target window handle is no longer valid");
         }
         if IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
-            std::thread::sleep(Duration::from_millis(80));
         }
-
-        if SetForegroundWindow(hwnd).as_bool() {
-            std::thread::sleep(Duration::from_millis(50));
+        let _ = SetForegroundWindow(hwnd);
+        if is_window_focused(hwnd) {
             return Ok(());
         }
-
-        // Attach thread input to bypass background SetForegroundWindow restrictions
         let fg = GetForegroundWindow();
         let fg_tid = if !fg.0.is_null() {
             GetWindowThreadProcessId(fg, None)
@@ -327,16 +334,22 @@ pub fn focus_window(hwnd: HWND) -> Result<()> {
         let cur_tid = GetCurrentThreadId();
         let attached =
             fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
-
         let _ = BringWindowToTop(hwnd);
         let _ = SetForegroundWindow(hwnd);
-
         if attached {
             let _ = AttachThreadInput(cur_tid, fg_tid, false);
         }
     }
-    std::thread::sleep(Duration::from_millis(60));
-    Ok(())
+    let deadline = Instant::now() + Duration::from_millis(500);
+    loop {
+        if is_window_focused(hwnd) {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            bail!("FOCUS_LOST: Target window did not become foreground within 500ms");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 pub fn get_window_rect(hwnd: HWND) -> Result<[i32; 4]> {
@@ -429,7 +442,9 @@ mod tests {
             mk_win("0x0001", "Doc1 - Notepad", 100, false),
             mk_win("0x0002", "Doc2 - Notepad", 101, false),
         ];
-        let err = select_window_from_list(&wins, "Notepad").unwrap_err().to_string();
+        let err = select_window_from_list(&wins, "Notepad")
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("Multiple windows (2) match 'Notepad'"));
         assert!(err.contains("0x0001"));
         assert!(err.contains("0x0002"));
@@ -448,7 +463,9 @@ mod tests {
         assert_eq!(ok.handle, "0x0002");
 
         let only_min = vec![mk_win("0x0001", "MinimizedApp", 100, true)];
-        let err = select_window_from_list(&only_min, "Minimized").unwrap_err().to_string();
+        let err = select_window_from_list(&only_min, "Minimized")
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("is_minimized=true"));
     }
 }

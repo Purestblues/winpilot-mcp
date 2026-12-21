@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.7.0 (2026-12-21)
+
+- UIA 属性改用 CacheRequest/BuildCache 批量读取，批次内复用实例和窗口根引用，精确路径找到后提前停止遍历；目标重新查询以检查歧义，操作前核对实时位置与窗口归属。
+- 去掉固定聚焦休眠，改为实际焦点检查和有限等待；失焦后停止键盘输入。
+- gui_capture、批内 capture 和最终 observe 支持 file/inline/both 与 max_edge；原生 MCP 图片直返，无需追加读取文件，inline 不落盘。
+- 增加真实 WPF 回归：图片字节与顺序、动态控件替换、重复 ID、最小化恢复和失焦保护。
+
+## v0.6.0 (2026-12-21)
+
+- `gui_act` 新增精确语义 target、fill、set_checked、wait_for、assert 和最终 observe，减少模型往返；失败返回部分执行结果与现场，不自动重放副作用动作。
+- 更新 MCP Instructions 与 gui-verify Skill，优先批处理、条件等待及按需观察。
+- 发布包以 README 作为 Agent 安装入口，新增机器可读 manifest、JSON 安装报告和全载荷 SHA-256 校验。
+- 统一首次安装、旧版升级和同版修复；按目标宿主配置，保留自定义设置和备份，拒绝损坏配置与版本降级。
+- Qoder 使用官方连接器管理接口注册，不改内部配置；安装脚本明确区分程序已安装、冒烟通过和宿主实际已连接。
+- 增加可隔离的安装回归测试，安装冒烟关闭后台更新检查；提供 WINPILOT_DISABLE_UPDATE_CHECK=1 显式禁用后台检查。
+
 ## v0.5.0 (2026-11-24)
 
 - **新增内嵌探针视频与模型视频模态探测（`gui_probe_video`）**：

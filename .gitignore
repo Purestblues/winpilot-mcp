@@ -4,6 +4,7 @@
 
 # Release archives & generated checksums
 *.zip
+*.zip.sha256
 SHA256SUMS.txt
 
 # Local caches, logs, and backup files

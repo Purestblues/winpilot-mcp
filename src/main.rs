@@ -40,7 +40,14 @@ fn run_selftest() -> anyhow::Result<()> {
     let windows = list_windows(None, false)?;
     if let Some(first) = windows.first() {
         let tree = inspect_window(&first.handle, 2, 400, None, false, false).ok();
-        let cap = capture_window(&first.handle, None, None).ok();
+        let cap = capture_window(
+            &first.handle,
+            None,
+            None,
+            crate::win32::capture::CaptureDelivery::File,
+            crate::win32::capture::default_max_edge(),
+        )
+        .ok();
         let summary = serde_json::json!({
             "status": "ok",
             "version": env!("CARGO_PKG_VERSION"),
@@ -114,35 +121,37 @@ fn handle_cli_args() -> Option<i32> {
                 Some(1)
             }
         },
-        [flag] if flag == "--self-update" => match crate::updater::check_for_updates(true, 10_000) {
-            Ok(info) if info.update_available => {
-                match crate::updater::download_and_apply_update(&info, 45_000) {
-                    Ok(applied) => {
-                        println!(
-                            "{}",
-                            serde_json::to_string_pretty(&applied)
-                                .unwrap_or_else(|_| "{}".to_string())
-                        );
-                        Some(0)
-                    }
-                    Err(e) => {
-                        eprintln!("Self-update failed: {e}");
-                        Some(1)
+        [flag] if flag == "--self-update" => {
+            match crate::updater::check_for_updates(true, 10_000) {
+                Ok(info) if info.update_available => {
+                    match crate::updater::download_and_apply_update(&info, 45_000) {
+                        Ok(applied) => {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&applied)
+                                    .unwrap_or_else(|_| "{}".to_string())
+                            );
+                            Some(0)
+                        }
+                        Err(e) => {
+                            eprintln!("Self-update failed: {e}");
+                            Some(1)
+                        }
                     }
                 }
+                Ok(info) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&info).unwrap_or_else(|_| "{}".to_string())
+                    );
+                    Some(0)
+                }
+                Err(e) => {
+                    eprintln!("Update check failed: {e}");
+                    Some(1)
+                }
             }
-            Ok(info) => {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&info).unwrap_or_else(|_| "{}".to_string())
-                );
-                Some(0)
-            }
-            Err(e) => {
-                eprintln!("Update check failed: {e}");
-                Some(1)
-            }
-        },
+        }
         [flag, out_path] if flag == "--generate-probe-asset" => {
             match crate::probe_video::generate_probe_asset(std::path::Path::new(out_path)) {
                 Ok(p) => {

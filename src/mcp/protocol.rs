@@ -77,6 +77,11 @@ pub enum ContentBlock {
     Resource {
         resource: EmbeddedResource,
     },
+    Image {
+        data: String,
+        #[serde(rename = "mimeType")]
+        mime_type: String,
+    },
 }
 
 #[derive(Debug, Serialize)]

@@ -387,6 +387,9 @@ fn write_cached_update(res: &UpdateCheckResult) {
 /// Non-blocking check triggered on MCP `initialize`:
 /// returns cached update notice immediately if available, and refreshes cache in background if stale (>24h).
 pub fn trigger_background_check_and_get_cached() -> Option<UpdateCheckResult> {
+    if std::env::var("WINPILOT_DISABLE_UPDATE_CHECK").as_deref() == Ok("1") {
+        return None;
+    }
     let cached = read_cached_update();
     let now = now_epoch_secs();
     let is_fresh = cached

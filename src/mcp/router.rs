@@ -5,6 +5,17 @@ use crate::mcp::protocol::{JsonRpcRequest, JsonRpcResponse, ToolCallResult, Tool
 use crate::tools;
 
 pub fn list_tools() -> Vec<ToolDefinition> {
+    let target_schema = json!({
+        "type": "object",
+        "description": "Exact, case-sensitive UIA property match scoped to this window. All supplied fields are ANDed; multiple matches fail with candidates instead of guessing. Requires id or name.",
+        "properties": {
+            "id": { "type": "string", "minLength": 1, "description": "Full AutomationId" },
+            "name": { "type": "string", "minLength": 1, "description": "Accessible control name" },
+            "role": { "type": "string", "enum": ["Button", "Input", "CheckBox", "Radio", "ComboBox", "Item", "MenuItem", "Tab", "Text", "Document", "Link", "Slider", "Custom", "Pane", "Group"] }
+        },
+        "anyOf": [{ "required": ["id"] }, { "required": ["name"] }],
+        "additionalProperties": false
+    });
     vec![
         ToolDefinition {
             name: "gui_list_windows",
@@ -66,7 +77,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "gui_capture",
-            description: "Capture a screenshot of a window (works even when occluded via PrintWindow), downscale longest edge to <=1024px, save JPEG/PNG to disk, and return the file path and original physical size.",
+            description: "Capture a window (including occluded windows via PrintWindow), scaled to max_edge<=1024. Use delivery=inline to return a native MCP image directly without a separate file-read call; file (default) saves a path, both saves and embeds. Prefer UIA for non-visual checks.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -76,8 +87,10 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                     },
                     "save_path": {
                         "type": "string",
-                        "description": "Optional output file path (.jpg or .png). Defaults to ~/.gui_cache/window_<timestamp>.jpg"
+                        "description": "Optional output file path (.jpg or .png), only for file/both delivery. Defaults to ~/.gui_cache/window_<timestamp>.jpg"
                     },
+                    "delivery": { "type": "string", "enum": ["file", "inline", "both"], "default": "file", "description": "inline returns an MCP ImageContent (JPEG) without writing a file; both returns the saved JPEG/PNG and the same image. Text metadata image_content_index identifies the image content block." },
+                    "max_edge": { "type": "integer", "minimum": 256, "maximum": 1024, "default": 1024 },
                     "crop_region": {
                         "type": "array",
                         "items": { "type": "integer" },
@@ -209,7 +222,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "gui_act",
-            description: "Pre-validate and execute a batch of GUI actions on a window (all-or-nothing validation before execution). Coordinates are relative to the full window bounding rect (GetWindowRect): 0.0 <= c <= 1.0 is normalized ratio (1.0 = 100% edge); c > 1.0 is physical pixels. Supports synchronized animation recording via top-level `record` or `record_start`/`record_stop` actions, plus `hover` for pointer-over transitions. Example: [{\"type\":\"hover\",\"element_path\":\"/SubmitBtn\"},{\"type\":\"wait\",\"ms\":300}]",
+            description: "Preferred GUI interaction tool: batch predictable consecutive actions in ONE call; split only for unknown UI decisions. Use target={id/name,role?} for exact UIA lookup, fill/set_checked for verified state changes, wait_for instead of guessed sleeps, and observe={tree:true} to return the final UI without another inspect call. Example: actions=[{type:'fill',target:{id:'UserName'},text:'Alex'},{type:'click',target:{name:'Save',role:'Button'}},{type:'wait_for',target:{name:'Saved'},state:'visible'}]. Pre-validates the whole batch. Runtime failures STOP, return executed/failed_index/error and a best-effort UI tree with isError=true; completed actions are NOT rolled back and must not be replayed blindly. Coordinates are full-window-relative: 0..1 ratios, >1 physical pixels. Also supports hover, capture and synchronized record/record_start/record_stop.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -265,6 +278,19 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                             "model_video_support": { "type": "boolean" }
                         }
                     },
+                    "observe": {
+                        "type": "object",
+                        "description": "Optional final observation, in this same call. Default when supplied: a visible UI tree with 600-token budget; screenshots are opt-in; delivery=inline/both returns an MCP image in this same response (file is the default). Runtime failure returns this observation or the default tree if omitted. Observation errors do not undo successful actions.",
+                        "additionalProperties": false,
+                        "properties": {
+                            "tree": { "type": "boolean", "default": true },
+                            "screenshot": { "type": "boolean", "default": false },
+                            "delivery": { "type": "string", "enum": ["file", "inline", "both"], "default": "file" },
+                            "max_edge": { "type": "integer", "minimum": 256, "maximum": 1024, "default": 1024 },
+                            "budget": { "type": "integer", "minimum": 100, "maximum": 8000, "default": 600 },
+                            "max_depth": { "type": "integer", "minimum": 1, "maximum": 14, "default": 4 }
+                        }
+                    },
                     "actions": {
                         "type": "array",
                         "minItems": 1,
@@ -276,7 +302,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                             "properties": {
                                 "type": {
                                     "type": "string",
-                                    "enum": ["click", "hover", "type", "hotkey", "drag", "scroll", "wait", "capture", "record_start", "record_stop"],
+                                    "enum": ["click", "hover", "fill", "set_checked", "wait_for", "assert", "type", "hotkey", "drag", "scroll", "wait", "capture", "record_start", "record_stop"],
                                     "description": "Action kind"
                                 },
                                 "x": {
@@ -286,6 +312,20 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                                 "y": {
                                     "type": "number",
                                     "description": "Used by type=click/hover (required unless element_path set) and type=scroll (optional). 0.0..=1.0 = normalized window ratio; >1.0 = window-relative physical pixels."
+                                },
+                                "target": target_schema,
+                                "state": {
+                                    "type": "string",
+                                    "enum": ["exists", "visible", "hidden", "gone", "enabled", "checked", "unchecked", "text_contains"],
+                                    "description": "Required for wait_for/assert. hidden includes absent; gone means absent. checked/unchecked require TogglePattern. text_contains checks ValuePattern value or accessible Name and requires text. assert checks once; wait_for polls locally without sending input. Ambiguous selectors and provider errors fail immediately."
+                                },
+                                "checked": {
+                                    "type": "boolean",
+                                    "description": "Required for set_checked. Uses TogglePattern only if state differs and verifies it; no blind double-toggle."
+                                },
+                                "timeout_ms": {
+                                    "type": "integer", "minimum": 1, "maximum": 120000, "default": 3000,
+                                    "description": "Used by wait_for; bounded by the remaining batch deadline. Does not forcibly interrupt a blocked native UIA provider."
                                 },
                                 "element_path": {
                                     "type": "string",
@@ -308,7 +348,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                                 },
                                 "text": {
                                     "type": "string",
-                                    "description": "Used by type=type (required). Supports CJK, ASCII, paths, and '\\n'."
+                                    "description": "Required for type/fill or state=text_contains. fill replaces and verifies the value via UIA ValuePattern, supports empty text to clear; unsupported/read-only/password controls fail explicitly. type retains existing keyboard/paste modes."
                                 },
                                 "type_mode": {
                                     "type": "string",
@@ -358,9 +398,10 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                                     "type": "integer",
                                     "description": "Used by type=wait (required): milliseconds to sleep (max 30000)"
                                 },
+                                "delivery": { "type": "string", "enum": ["file", "inline", "both"], "default": "file", "description": "Used by capture; inline sends an MCP image without saving a file; both saves and embeds. Images are ordered by capture actions then final observation, indexed by image_content_index." },
                                 "save_as": {
                                     "type": "string",
-                                    "description": "Used by type=capture (optional): filename or path (.jpg/.png). Omit to save in ~/.gui_cache/"
+                                    "description": "Used by type=capture with delivery=file/both (optional): filename or path (.jpg/.png). Omit to save in ~/.gui_cache/; incompatible with inline"
                                 },
                                 "save_path": {
                                     "type": "string",
@@ -385,7 +426,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                                 },
                                 "max_edge": {
                                     "type": "integer",
-                                    "description": "Used by type=record_start: optional max longest edge override (256..1920)"
+                                    "description": "Used by capture: screenshot longest edge (256..1024, default 1024); by record_start: video longest edge override (256..1920)"
                                 },
                                 "output_mode": {
                                     "type": "string",
@@ -504,7 +545,7 @@ pub async fn handle_request(req: JsonRpcRequest) -> Option<JsonRpcResponse> {
                 .unwrap_or("2024-11-05");
 
             let mut instructions = String::from(
-                "Use winpilot-mcp (gui_controller) proactively whenever developing, modifying, or debugging Windows desktop/GUI applications (WPF, WinUI, Avalonia, WinForms, Qt, Tauri, Electron, etc.). Before verifying animations or transitions with gui_record / gui_act(record), check video modality via gui_probe_video (skipped automatically if modality is already declared) so recording routes to H.264 MP4 when video-capable or degrades cleanly to filmstrip screenshots otherwise. Choose quality='high'|'medium'|'low' based on whether you are fine-polishing UI, doing daily dev, or prototyping.",
+                "Use winpilot-mcp (gui_controller) proactively whenever developing, modifying, or debugging Windows desktop/GUI applications (WPF, WinUI, Avalonia, WinForms, Qt, Tauri, Electron, etc.). For efficiency, batch predictable actions into ONE gui_act call. If the window and exact target are known, act directly instead of always listing windows, inspecting and capturing. Use target selectors, fill/set_checked, wait_for conditions and observe={tree:true}; request screenshots only for visual questions. When the host supports images, use delivery='inline' on gui_capture, capture actions or observe.screenshot to see the image in the same response without a separate file read; use 'both' to also retain a file. Split batches only when the next step depends on unknown UI state. On partial failure inspect executed/failed_index/error and the returned observation; never blindly replay the whole batch. Before verifying animations or transitions with gui_record / gui_act(record), check video modality via gui_probe_video (skipped automatically if modality is already declared) so recording routes to H.264 MP4 when video-capable or degrades cleanly to filmstrip screenshots otherwise. Choose quality='high'|'medium'|'low' based on whether you are fine-polishing UI, doing daily dev, or prototyping.",
             );
             if let Some(ref upd) = cached_update {
                 instructions.push_str(&format!(
@@ -581,14 +622,12 @@ async fn dispatch_tool(name: String, arguments: Option<Value>) -> ToolCallResult
         "gui_inspect_window" => {
             tools::inspect::run(arguments.unwrap_or(Value::Null)).map(ToolCallResult::text)
         }
-        "gui_capture" => {
-            tools::capture::run(arguments.unwrap_or(Value::Null)).map(ToolCallResult::text)
-        }
+        "gui_capture" => tools::capture::run(arguments.unwrap_or(Value::Null)),
         "gui_probe_video" => tools::probe_video::run_result(arguments.unwrap_or(Value::Null)),
         "gui_record" => {
             tools::record::run(arguments.unwrap_or(Value::Null)).map(ToolCallResult::text)
         }
-        "gui_act" => tools::act::run(arguments.unwrap_or(Value::Null)).map(ToolCallResult::text),
+        "gui_act" => tools::act::run(arguments.unwrap_or(Value::Null)),
         "gui_close_window" => {
             tools::close::run(arguments.unwrap_or(Value::Null)).map(ToolCallResult::text)
         }
@@ -631,13 +670,22 @@ mod tests {
             params: None,
         };
         let list_resp = handle_request(list_req).await.expect("should respond");
-        let tools = list_resp.result.unwrap()["tools"].as_array().unwrap().clone();
+        let tools = list_resp.result.unwrap()["tools"]
+            .as_array()
+            .unwrap()
+            .clone();
         assert_eq!(tools.len(), 8);
 
-        let update_tool = tools.iter().find(|t| t["name"] == "gui_check_update").unwrap();
+        let update_tool = tools
+            .iter()
+            .find(|t| t["name"] == "gui_check_update")
+            .unwrap();
         assert!(update_tool["inputSchema"]["properties"]["auto_update"].is_object());
 
-        let probe_tool = tools.iter().find(|t| t["name"] == "gui_probe_video").unwrap();
+        let probe_tool = tools
+            .iter()
+            .find(|t| t["name"] == "gui_probe_video")
+            .unwrap();
         assert!(probe_tool["inputSchema"]["properties"]["delivery"].is_object());
         assert!(probe_tool["inputSchema"]["properties"]["observed_colors"].is_object());
 
@@ -653,12 +701,46 @@ mod tests {
         assert!(props["x"].is_object());
         assert!(props["y"].is_object());
         assert!(props["element_path"].is_object());
+        assert!(props["target"]["properties"]["id"].is_object());
+        assert!(props["state"]["enum"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("text_contains")));
+        for action in ["fill", "set_checked", "wait_for", "assert"] {
+            assert!(props["type"]["enum"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(action)));
+        }
+        assert_eq!(
+            act_tool["inputSchema"]["properties"]["observe"]["properties"]["budget"]["default"],
+            600
+        );
         assert!(props["type_mode"].is_object());
         assert!(props["allow_outside"].is_object());
         assert!(props["text"].is_object());
         assert!(props["keys"].is_object());
         assert!(props["ms"].is_object());
         assert!(props["save_path"].is_object());
+        let capture_tool = tools.iter().find(|t| t["name"] == "gui_capture").unwrap();
+        let capture = &capture_tool["inputSchema"]["properties"];
+        let observe = &act_tool["inputSchema"]["properties"]["observe"]["properties"];
+        for options in [capture, observe, props] {
+            assert_eq!(
+                options["delivery"]["enum"],
+                json!(["file", "inline", "both"])
+            );
+            assert_eq!(options["delivery"]["default"], "file");
+        }
+        for options in [capture, observe] {
+            assert_eq!(options["max_edge"]["minimum"], 256);
+            assert_eq!(options["max_edge"]["maximum"], 1024);
+            assert_eq!(options["max_edge"]["default"], 1024);
+        }
+        assert!(res["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("delivery='inline'"));
     }
 
     #[tokio::test]
@@ -709,7 +791,10 @@ mod tests {
             })),
         };
         let probe_resp = handle_request(probe_req).await.unwrap();
-        let content = probe_resp.result.unwrap()["content"].as_array().unwrap().clone();
+        let content = probe_resp.result.unwrap()["content"]
+            .as_array()
+            .unwrap()
+            .clone();
         assert_eq!(content.len(), 2);
         assert_eq!(content[0]["type"], "text");
         assert_eq!(content[1]["type"], "resource");
